@@ -25,16 +25,23 @@ jobs:
       - name: Prepare kernel headers for modules (4.14.357-openela-rc1-flyme)
         run: |
           cd kernel
-          # Match exact running vermagic suffix (-flyme)
+          # Match exact running vermagic: 4.14.357-openela-rc1-flyme
           cp arch/arm64/configs/camellian_gl_defconfig .config
           sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION="-flyme"/' .config
           grep -q '^CONFIG_LOCALVERSION=' .config || echo 'CONFIG_LOCALVERSION="-flyme"' >> .config
+          sed -i 's/^CONFIG_LOCALVERSION_AUTO=.*/# CONFIG_LOCALVERSION_AUTO is not set/' .config
+          echo '# CONFIG_LOCALVERSION_AUTO is not set' >> .config
+          # Ensure EXTRAVERSION contains -openela-rc1 (avoid -g<sha> from git)
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL|EXTRAVERSION)' Makefile | head -n 5
+          sed -i 's/^EXTRAVERSION = .*/EXTRAVERSION = -openela-rc1/' Makefile
           make ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
             OBJCOPY=llvm-objcopy STRIP=llvm-strip \
             CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
             olddefconfig modules_prepare
-          # Check generated UTS_RELEASE
           cat include/generated/utsrelease.h
+          grep -q '"4.14.357-openela-rc1-flyme"' include/generated/utsrelease.h || {
+            echo "ERROR: utsrelease mismatch!"; exit 1;
+          }
 
       - name: Inject exact running kernel symbol CRCs into Module.symvers
         run: |
