@@ -84,6 +84,30 @@ jobs:
           cp camellia_ramboot/camellia_jump_stub.c modbuild/
           # Remove extern decl clash (included via camellia_jump_stub.c in same TU)
           sed -i 's/^extern void camellia_jump_to(unsigned long entry);/void camellia_jump_to(unsigned long entry);/' modbuild/uefi_jump_main.c
+          # Force OVL0_2L into pure LINEAR uncompressed 1088x2400 BGRX8888 (pitch=4352, comp_bit=0)
+          # when contig_fb=1 switches OVL0_2L to 0x9C000000 (fixes AFBC "weird graphics"!).
+          python3 - <<'PY'
+          p = "modbuild/uefi_jump_main.c"
+          s = open(p).read()
+          old = "\twritel(CONTIG_FB_IOVA, ovl + DISP_REG_OVL_ADDR);\n\twmb();"
+          new = (
+              "\t{\n"
+              "\t\tu32 dp = readl(ovl + 0x24);\n"
+              "\t\tu32 cn = readl(ovl + 0x30);\n"
+              "\t\twritel(0x1U, ovl + DISP_REG_OVL_SRC_CON);           /* Layer 0 only */\n"
+              "\t\twritel(dp & ~(1U << 4), ovl + 0x24);                 /* AFBC off (linear!) */\n"
+              "\t\twritel(0x0U, ovl + DISP_REG_OVL_L0_PITCH_MSB);       /* clear AFBC pitch MSB */\n"
+              "\t\twritel(4352U, ovl + DISP_REG_OVL_L0_PITCH);          /* 1088 * 4 bytes */\n"
+              "\t\twritel((cn & ~0x0300f000U) | (3U << 12) | 0xffU, ovl + 0x30); /* BGRX linear */\n"
+              "\t\twritel(0x0U, ovl + 0x3c);                            /* offset = 0 */\n"
+              "\t}\n"
+              "\twritel(CONTIG_FB_IOVA, ovl + DISP_REG_OVL_ADDR);\n"
+              "\twmb();"
+          )
+          assert old in s, "target snippet not found in uefi_jump_main.c!"
+          open(p, "w").write(s.replace(old, new, 1))
+          print("Patched uefi_jump_main.c for linear uncompressed BGRX8888 scanout!")
+          PY
           cat > modbuild/uefi_jump_all.c <<'ALL'
           #include "uefi_jump_main.c"
           #include "camellia_jump_stub.c"
