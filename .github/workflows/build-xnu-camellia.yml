@@ -24,17 +24,39 @@ jobs:
           export HOMEBREW_NO_AUTO_UPDATE=1
           export HOMEBREW_NO_INSTALL_CLEANUP=1
           export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          mkdir -p "$RUNNER_TEMP/bin"
+          # Check for preinstalled jq/cmake/ninja (already present on macos-15-intel!)
           MISSING=""
           for pkg in jq cmake ninja; do
             command -v "$pkg" >/dev/null 2>&1 || MISSING="$MISSING $pkg"
           done
-          BASH_VER=$(bash -c 'echo ${BASH_VERSINFO[0]}')
-          [ "${BASH_VER:-0}" -ge 4 ] 2>/dev/null || MISSING="$MISSING bash"
-          echo "Preinstalled bash major=$BASH_VER; missing:$MISSING"
           if [ -n "$MISSING" ]; then
             brew install $MISSING
           fi
-          mkdir -p "$RUNNER_TEMP/bin"
+          # Find preinstalled bash >= 4, otherwise build minimal GNU bash 5.2 in ~15s (NO readline/libunistring!)
+          GOOD_BASH=""
+          for b in /usr/local/bin/bash /opt/homebrew/bin/bash "$(command -v bash)"; do
+            if [ -x "$b" ]; then
+              v=$("$b" -c 'echo ${BASH_VERSINFO[0]}' 2>/dev/null || echo 0)
+              echo "Found $b (major=$v)"
+              if [ "$v" -ge 4 ] 2>/dev/null; then GOOD_BASH="$b"; break; fi
+            fi
+          done
+          if [ -z "$GOOD_BASH" ]; then
+            echo "Building minimal GNU bash 5.2.37 (no readline/nls)..."
+            mkdir -p "$RUNNER_TEMP/bash_src"
+            curl -fSL --retry 3 https://ftp.gnu.org/gnu/bash/bash-5.2.37.tar.gz \
+              | tar -xz -C "$RUNNER_TEMP/bash_src" --strip-components=1
+            (cd "$RUNNER_TEMP/bash_src" && \
+              ./configure --prefix="$RUNNER_TEMP/bash_inst" --disable-nls --without-bash-malloc --disable-readline >/dev/null && \
+              make -j"$(sysctl -n hw.ncpu)" >/dev/null && \
+              make install >/dev/null)
+            ln -sf "$RUNNER_TEMP/bash_inst/bin/bash" "$RUNNER_TEMP/bin/bash"
+            rm -rf "$RUNNER_TEMP/bash_src"
+          else
+            ln -sf "$GOOD_BASH" "$RUNNER_TEMP/bin/bash"
+          fi
+          "$RUNNER_TEMP/bin/bash" --version | head -1
           for t in gum xcodes; do
             printf '#!/bin/sh\nexit 0\n' > "$RUNNER_TEMP/bin/$t"
             chmod +x "$RUNNER_TEMP/bin/$t"
