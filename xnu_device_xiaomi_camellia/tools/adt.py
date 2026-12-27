@@ -1,25 +1,47 @@
 #!/usr/bin/env python3
 """camellia (Redmi Note 10T 5G / MT6833) Apple Device Tree (ADT) generator.
 
-All addresses and IRQs were read directly from /sys/firmware/fdt on M2103K19C.
-Reuses Open Mapple's ADT binary format (compatible with mapple_build/tools/mkadt.py).
+All addresses and IRQs were read directly from /sys/firmware/fdt and /proc/iomem
+on M2103K19C. Layout matches Open Mapple's mapple_build/tools/mkadt.py for
+xnu-11215 (32 MiB-aligned contiguous DRAM at 0xC0000000, /pram panic log at top,
+non-zero SOC_BASE, /defaults, /buttons, /mapple-fbcon on linear 0x9C000000,
+/arm-io/gic with virtual-timer-intid=27, and mapple,platform root compatible).
+
 Usage: python3 adt.py out.adt
 """
+import hashlib
 import struct
 import sys
 
 # Live verified values for camellia (M2103K19C, 4 GiB LPDDR4X, MT6833)
-SOC_BASE = 0x00000000
-DRAM_BASE = 0x40000000
-DRAM_SIZE = 0x100000000  # 4 GiB
-# Framebuffer from LK /chosen/atag,videolfb & uefi-camellia verified 1088px stride (BGRX32)
-FB_BASE = 0x7BA10000
+# /arm-io children are relative to SOC_BASE; must NOT be 0 (serial_init bails).
+SOC_BASE = 0x01000000
+
+# Live /proc/iomem shows 0xC0000000..0xFFE5FFFF is pure contiguous System RAM
+# (zero reserved holes!). We use 992 MiB at 0xC0000000 (32 MiB aligned for
+# start.s's 16K-granule L2 block mapping) and carve 1 MiB at top for /pram.
+# This matches MT6781 (viva/spaced) and stays far away from ATF (0x48C00000),
+# ramoops (0x48090000), payload (0x98000000), linear FB (0x9C000000),
+# shim (0xA0000000), and FB handoff (0xA4000000).
+DRAM_BASE = 0xC0000000
+DRAM_SPAN = 0x3E000000         # 992 MiB [0xC0000000..0xFE000000)
+PANIC_LOG_SIZE = 0x00100000    # 1 MiB at [0xFDF00000..0xFE000000)
+PANIC_BASE = DRAM_BASE + DRAM_SPAN - PANIC_LOG_SIZE
+DRAM_SIZE = DRAM_SPAN - PANIC_LOG_SIZE  # 991 MiB (0x3DF00000)
+
+# Total physical RAM & 21 live 16 KiB-aligned reserved-memory holes (reference)
+PHYS_DRAM_BASE = 0x40000000
+PHYS_DRAM_SIZE = 0x100000000
+
+# Our verified linear uncompressed BGRX8888 framebuffer set up by uefi_jump.ko
+# (contig_fb=1 fb_pitch=4352): 1080x2400 visible, 1088px (4352 B) pitch.
+FB_BASE = 0x9C000000
 FB_WIDTH = 1080
 FB_HEIGHT = 2400
-FB_STRIDE = 1088 * 4  # 4352 bytes (NOT 4320!) — verified by uefi-camellia pitch test
-FB_DEPTH = 32
+FB_STRIDE = 1088 * 4  # 4352 bytes (NOT 4320!)
+FB_SIZE = (FB_STRIDE * FB_HEIGHT + 0x3FFF) & ~0x3FFF  # 0x009F8000
 
-# Live virtual timer INTID from /timer: PPI 11 -> 16 + 11 = 27 (NOT MT6781's 19!)
+# Live virtual timer INTID from /timer: PPI 11 -> 16 + 11 = 27
 VTIMER_INTID = 27
 GICD_BASE = 0x0C000000
 GICD_SIZE = 0x00040000
@@ -27,8 +49,9 @@ GICR_BASE = 0x0C040000
 GICR_SIZE = 0x00200000
 TIMEBASE_HZ = 13000000
 
-# Synthetic ECID ('MT6833' + 1)
+# Synthetic ECID ('MT6833' + 1) and placeholder manifest hash
 CAMELLIA_ECID = 0x4D54363833330001
+BOOT_MANIFEST_HASH = hashlib.sha384(b"camellia open-mapple boot manifest").digest()
 
 # 21 merged 16 KiB-aligned reserved-memory holes from live M2103K19C FDT
 MEM_HOLES = [
@@ -36,7 +59,7 @@ MEM_HOLES = [
     (0x048C00000, 0x048E00000),  # atf-reserved (DO NOT TOUCH!)
     (0x070000000, 0x075000000),  # tee-reserved
     (0x077FF0000, 0x078000000),  # SPM-reserved
-    (0x07BA10000, 0x07E844000),  # framebuffer, tee_ree, tee-secmem, gz-log
+    (0x07BA10000, 0x07E844000),  # LK framebuffer, tee_ree, tee-secmem, gz-log
     (0x07E900000, 0x07FE00000),  # MCUPM, gz
     (0x07FEB0000, 0x07FFB0000),  # SSPM
     (0x07FFBC000, 0x080000000),  # log_store, emi_mbist_buf
@@ -73,6 +96,10 @@ def pad4(b: bytes) -> bytes:
     return b if r == 0 else b + b"\x00" * (4 - r)
 
 
+def io(pa: int, size: int) -> bytes:
+    return u64(pa - SOC_BASE, size)
+
+
 def pack_node(name: str, props: list, children: list = ()) -> bytes:
     all_props = [("name", cstr(name))] + list(props)
     out = struct.pack("<II", len(all_props), len(children))
@@ -84,126 +111,163 @@ def pack_node(name: str, props: list, children: list = ()) -> bytes:
     return out
 
 
+def mac(ecid: int, last: int) -> bytes:
+    return bytes([0x02]) + struct.pack(">Q", ecid)[3:7] + bytes([last])
+
+
 def build_adt() -> bytes:
+    # Verify our XNU RAM + /pram window does not touch any live reserved hole
+    for a, b in MEM_HOLES:
+        assert not (DRAM_BASE < b and a < DRAM_BASE + DRAM_SPAN), (
+            f"XNU RAM overlaps hole {a:#x}..{b:#x}"
+        )
+    assert DRAM_BASE % 0x02000000 == 0, "DRAM_BASE must be 32 MiB aligned"
+
     ph = iter(range(1, 1000))
+    next_ph = lambda: ("AAPL,phandle", u32(next(ph)))
     gic_ph = next(ph)
+
     chosen = pack_node("chosen", [
-        ("AAPL,phandle", u32(next(ph))),
+        next_ph(),
         ("dram-base", u64(DRAM_BASE)),
         ("dram-size", u64(DRAM_SIZE)),
-        ("nvram-proxy-data", b"\x00" * 0x40),
-        ("boot-args", cstr("cpus=8 mp_conlog=1 mp_ufsrw=0 mp_rootrw=0")),
-        ("unique-chip-id", u64(CAMELLIA_ECID)),
+        ("random-seed", bytes(64)),  # shim overwrites with cntpct_el0 entropy
         ("debug-enabled", u32(1)),
+        ("embedded-panic-log-size", u32(PANIC_LOG_SIZE)),
+        ("firmware-version", cstr("mapple-camellia-shim")),
+        ("system-firmware-version", cstr("mapple-camellia-shim")),
+        ("boot-manifest-hash", BOOT_MANIFEST_HASH),
+        ("crypto-hash-method", cstr("sha2-384")),
+        ("display-scale", u32(3)),
+        ("unique-chip-id", u64(CAMELLIA_ECID)),
+        ("chip-id", u32(0x8015)),
+        ("certificate-production-status", u32(0)),
+        ("effective-production-status-ap", u32(0)),
+        ("certificate-security-mode", u32(1)),
+        ("effective-security-mode-sep", u32(1)),
+        ("mac-address-wifi0", mac(CAMELLIA_ECID, 1)),
+        ("mac-address-bluetooth0", mac(CAMELLIA_ECID, 2)),
+        ("nvram-proxy-data", b"\x00" * 0x40),
+    ], [
+        pack_node("memory-map", [next_ph()]),
+        pack_node("asmb", [
+            next_ph(),
+            ("lp-sip0", u64(0x6F)),
+            ("lp-sip1", u32(1)),
+        ]),
     ])
+
+    defaults = pack_node("defaults", [
+        next_ph(),
+        ("no-effaceable-storage", u32(1)),
+    ])
+
     cpus = [
         pack_node(f"cpu{i}", [
-            ("AAPL,phandle", u32(next(ph))),
+            next_ph(),
             ("device_type", cstr("cpu")),
-            ("reg", u32(i << 8)),  # MT6833 MPIDR Aff1=cpu_id, Aff0=0
-            ("cpu-type", cstr("cortex-a76" if i >= 6 else "cortex-a55")),
+            ("compatible", cstr("arm,cortex-a76" if i >= 6 else "arm,cortex-a55") + cstr("ARM,v8")),
+            ("reg", u32(i << 8)),  # MT6833 MPIDR Aff1=core, Aff0=0
+            ("cpu-id", u32(i)),
+            ("cluster-id", u32(0)),
+            ("cluster-type", u32(0)),
+            ("die-cluster-id", u32(0)),
+            ("cluster-core-id", u32(i)),
+            ("l2-cache-id", u32(i)),
+            ("l3-cache-id", u32(0)),
+            ("state", cstr("running" if i == 0 else "stopped")),
             ("timebase-frequency", u32(TIMEBASE_HZ)),
             ("clock-frequency", u32(2200000000 if i >= 6 else 2000000000)),
-            ("state", cstr("running" if i == 0 else "stopped")),
+            ("bus-frequency", u32(100000000)),
+            ("memory-frequency", u32(2133000000)),
+            ("peripheral-frequency", u32(TIMEBASE_HZ)),
+            ("fixed-frequency", u32(TIMEBASE_HZ)),
         ])
         for i in range(8)
     ]
     cpu_node = pack_node("cpus", [
-        ("AAPL,phandle", u32(next(ph))),
+        next_ph(),
         ("#address-cells", u32(1)),
         ("#size-cells", u32(0)),
     ], cpus)
+
     arm_io = pack_node("arm-io", [
-        ("AAPL,phandle", u32(next(ph))),
-        ("device_type", cstr("arm-io")),
+        next_ph(),
+        ("device_type", cstr("mapple-io")),
+        ("compatible", cstr("mapple-io") + cstr("arm-io")),
         ("#address-cells", u32(2)),
         ("#size-cells", u32(2)),
-        ("ranges", u64(0, SOC_BASE, 0x20000000)),
+        ("ranges", u64(0, SOC_BASE, 0x100000000 - SOC_BASE)),
     ], [
         pack_node("gic", [
             ("AAPL,phandle", u32(gic_ph)),
             ("compatible", cstr("arm,gic-v3")),
             ("interrupt-controller", b""),
-            ("#interrupt-cells", u32(3)),
-            ("reg", u64(GICD_BASE, GICD_SIZE, GICR_BASE, GICR_SIZE)),
+            ("#interrupt-cells", u32(2)),
+            ("virtual-timer-intid", u32(VTIMER_INTID)),
+            ("reg", io(GICD_BASE, GICD_SIZE) + io(GICR_BASE, GICR_SIZE)),
         ]),
-        pack_node("timer", [
-            ("AAPL,phandle", u32(next(ph))),
-            ("compatible", cstr("arm,armv8-timer")),
-            ("interrupt-parent", u32(gic_ph)),
-            ("interrupts", u32(1, VTIMER_INTID - 16, 4)),
-            ("clock-frequency", u32(TIMEBASE_HZ)),
+        pack_node("wdt", [
+            next_ph(),
+            ("no-pmu", u32(1)),
         ]),
-        pack_node("uart0", [
-            ("AAPL,phandle", u32(next(ph))),
-            ("compatible", cstr("mediatek,mt6577-uart")),
-            ("reg", u64(0x11002000, 0x1000)),
-            ("interrupt-parent", u32(gic_ph)),
-            ("interrupts", u32(0, 109, 4)),
+        pack_node("disp0", [
+            next_ph(),
+            ("device_type", cstr("display-subsystem")),
+            ("compatible", cstr("mapple,display")),
+            ("canvas-width", u32(FB_WIDTH)),
+            ("canvas-height", u32(FB_HEIGHT)),
         ]),
-        pack_node("keypad", [
-            ("AAPL,phandle", u32(next(ph))),
-            ("compatible", cstr("mediatek,mt6833-keypad")),
-            ("reg", u64(0x10010000, 0x1000)),
-            ("interrupt-parent", u32(gic_ph)),
-            ("interrupts", u32(0, 74, 1)),
-        ]),
-        pack_node("pwrap", [
-            ("AAPL,phandle", u32(next(ph))),
-            ("compatible", cstr("mediatek,mt6833-pwrap")),
-            ("reg", u64(0x10026000, 0x1000, 0x10028000, 0x1000)),
-            ("interrupt-parent", u32(gic_ph)),
-            ("interrupts", u32(0, 220, 4)),
-        ]),
-        pack_node("ufshci", [
-            ("AAPL,phandle", u32(next(ph))),
-            ("compatible", cstr("mediatek,mt6833-ufshci")),
-            ("reg", u64(0x11270000, 0x2300, 0x11FA0000, 0x1000)),
-            ("interrupt-parent", u32(gic_ph)),
-            ("interrupts", u32(0, 105, 4)),
-        ]),
-        pack_node("mali", [
-            ("AAPL,phandle", u32(next(ph))),
-            ("compatible", cstr("mediatek,mt6833-mali")),
-            ("reg", u64(0x13000000, 0x4000, 0x13FBF000, 0x1000)),
-            ("interrupt-parent", u32(gic_ph)),
-            ("interrupts", u32(0, 364, 4, 0, 365, 4, 0, 366, 4, 0, 367, 4)),
-        ]),
-        pack_node("wlan", [
-            ("AAPL,phandle", u32(next(ph))),
-            ("compatible", cstr("mediatek,mt6833-wlan")),
-            ("reg", u64(0x18000000, 0x100000, 0x18002000, 0x1000)),
-            ("interrupt-parent", u32(gic_ph)),
-            ("interrupts", u32(0, 377, 4, 0, 378, 4)),
-        ]),
+        # No MT6781-specific peripheral drivers attached during early XNU RAM bring-up;
+        # keep uart0/keypad/pwrap nodes documented with verified relative addresses.
     ])
-    holes_blob = b"".join(u64(a, b - a) for a, b in MEM_HOLES)
-    mem_map = pack_node("memory-map", [
-        ("AAPL,phandle", u32(next(ph))),
-        ("reserved-holes", holes_blob),
-    ])
-    display = pack_node("display", [
-        ("AAPL,phandle", u32(next(ph))),
-        ("compatible", cstr("mapple,simplefb")),
-        ("reg", u64(FB_BASE, FB_STRIDE * FB_HEIGHT)),
+
+    fbcon = pack_node("mapple-fbcon", [
+        next_ph(),
+        ("reg", u64(FB_BASE, FB_SIZE)),
         ("width", u32(FB_WIDTH)),
         ("height", u32(FB_HEIGHT)),
         ("stride", u32(FB_STRIDE)),
-        ("depth", u32(FB_DEPTH)),
     ])
+
+    buttons = pack_node("buttons", [
+        next_ph(),
+        ("button-names", cstr("volup") + cstr("voldown") + cstr("hold")),
+        ("home-button-type", u32(2)),
+        ("opposed-power-vol-buttons", u32(1)),
+    ])
+
+    pram = pack_node("pram", [
+        next_ph(),
+        ("reg", u64(PANIC_BASE, PANIC_LOG_SIZE)),
+    ])
+
+    pad32 = lambda t: t.encode("ascii").ljust(32, b"\x00")
     return pack_node("device-tree", [
-        ("AAPL,phandle", u32(next(ph))),
+        next_ph(),
+        ("compatible", cstr("D321AP") + cstr("iPhone11,2") + cstr("mapple,platform")
+         + cstr("xiaomi,camellia") + cstr("mediatek,mt6833") + cstr("AppleARM")),
+        ("model", cstr("iPhone11,2")),
+        ("target-type", cstr("D321")),
+        ("target-sub-type", cstr("D321AP")),
+        ("manufacturer", cstr("Apple Inc.")),
+        ("serial-number", pad32("CAMELLIA00000000")),
+        ("model-number", pad32("M2103K19C")),
+        ("region-info", pad32("")),
+        ("regulatory-model-number", pad32("M2103K19C")),
         ("#address-cells", u32(2)),
         ("#size-cells", u32(2)),
-        ("model", cstr("Redmi Note 10T 5G (camellia)")),
-        ("compatible", cstr("xiaomi,camellia\x00mediatek,mt6833")),
-        ("target-type", cstr("camellia")),
-    ], [chosen, cpu_node, arm_io, mem_map, display])
+    ], [chosen, defaults, cpu_node, arm_io, fbcon, buttons, pram])
 
 
 if __name__ == "__main__":
     out = sys.argv[1] if len(sys.argv) > 1 else "camellia.adt"
     blob = build_adt()
     open(out, "wb").write(blob)
-    free_mib = (DRAM_SIZE - sum(b - a for a, b in MEM_HOLES)) / (1024 * 1024)
-    print(f"Wrote {out}: {len(blob)} bytes ({len(MEM_HOLES)} holes, {free_mib:.2f} MiB free DRAM)")
+    free_mib = (PHYS_DRAM_SIZE - sum(b - a for a, b in MEM_HOLES)) / (1024 * 1024)
+    print(
+        f"Wrote {out}: {len(blob)} bytes "
+        f"(XNU RAM {DRAM_BASE:#x}+{DRAM_SIZE:#x}, /pram {PANIC_BASE:#x}+{PANIC_LOG_SIZE:#x}, "
+        f"fbcon {FB_BASE:#x} {FB_WIDTH}x{FB_HEIGHT} stride {FB_STRIDE}, "
+        f"{len(MEM_HOLES)} ref holes, {free_mib:.2f} MiB total free DRAM)"
+    )

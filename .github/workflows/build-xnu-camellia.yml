@@ -1,0 +1,128 @@
+name: Build Open Mapple XNU 11215 kernel (camellia, MT6833)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-xnu-mt6833:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode 16.2 (or latest Xcode 16)
+        run: |
+          ls -d /Applications/Xcode*.app
+          XCODE=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -1 || true)
+          [ -n "$XCODE" ] || XCODE=$(ls -d /Applications/Xcode.app)
+          echo "Selected Xcode: $XCODE"
+          echo "DEVELOPER_DIR=$XCODE/Contents/Developer" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE/Contents/Developer" xcodebuild -version
+
+      - name: Install host build deps (jq, cmake, ninja, bash)
+        run: |
+          brew install jq cmake ninja bash
+          mkdir -p "$RUNNER_TEMP/bin"
+          for t in gum xcodes; do
+            printf '#!/bin/sh\nexit 0\n' > "$RUNNER_TEMP/bin/$t"
+            chmod +x "$RUNNER_TEMP/bin/$t"
+          done
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Download & install KDK 15.3 (24D60) from dortania/KdkSupportPkg
+        run: |
+          mkdir -p "$RUNNER_TEMP/kdk"
+          curl -fSL --retry 3 -o "$RUNNER_TEMP/kdk/kdk.dmg" \
+            "https://github.com/dortania/KdkSupportPkg/releases/download/24D60/Kernel_Debug_Kit_15.3_build_24D60.dmg"
+          hdiutil attach -nobrowse -mountpoint "$RUNNER_TEMP/kdk_mnt" "$RUNNER_TEMP/kdk/kdk.dmg"
+          sudo installer -pkg "$RUNNER_TEMP/kdk_mnt/KernelDebugKit.pkg" -target /
+          hdiutil detach "$RUNNER_TEMP/kdk_mnt" || true
+          rm -f "$RUNNER_TEMP/kdk/kdk.dmg"
+          ls -d /Library/Developer/KDKs/KDK_15.3*.kdk
+
+      - name: Checkout Open Mapple XNU 11215 + mediatek-common + mapple_build + dxb
+        run: |
+          mkdir -p "$RUNNER_TEMP/src"
+          git clone --depth 1 -b ipados-18.7-xnu11215 \
+            https://github.com/open-mapple/xnu_kernel_mapple.git "$RUNNER_TEMP/src/xnu_mapple"
+          git clone --depth 1 -b ipados-18.7-xnu11215 \
+            https://github.com/open-mapple/xnu_kernel_mediatek-common.git "$RUNNER_TEMP/src/mtk_common"
+          git clone --depth 1 -b ipados-18.7-xnu11215 \
+            https://github.com/open-mapple/mapple_build.git "$RUNNER_TEMP/src/mapple_build"
+          mkdir -p "$RUNNER_TEMP/dxb"
+          git init -q "$RUNNER_TEMP/dxb"
+          git -C "$RUNNER_TEMP/dxb" fetch -q --depth 1 \
+            https://github.com/blacktop/darwin-xnu-build 663906528d1cd5ea8fde7de6f16de73db9511549
+          git -C "$RUNNER_TEMP/dxb" checkout -q FETCH_HEAD
+          # arm64 (non-PAC) libfirehose patch (from mapple_build/core/mka.sh)
+          sed -i '' 's/ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"/ARCHS="x86_64 arm64e arm64" VALID_ARCHS="x86_64 arm64e arm64"/' "$RUNNER_TEMP/dxb/build.sh"
+          grep -q 'VALID_ARCHS="x86_64 arm64e arm64"' "$RUNNER_TEMP/dxb/build.sh"
+
+      - name: Merge XNU + mediatek-common + MT6833 SoC layer
+        run: |
+          D="$RUNNER_TEMP/dxb"
+          rm -rf "$D/xnu" && mkdir -p "$D/xnu"
+          (cd "$RUNNER_TEMP/src/xnu_mapple" && git ls-files -z -c | rsync -a -0 --files-from=- ./ "$D/xnu/")
+          (cd "$RUNNER_TEMP/src/mtk_common" && git ls-files -z -c | rsync -a -0 --files-from=- ./ "$D/xnu/")
+          (cd "$RUNNER_TEMP/src/mtk_common" && git ls-files '*.board') | while read -r f; do
+            cat "$D/xnu/$f" >> "$D/xnu/${f%.board}"
+            rm "$D/xnu/$f"
+          done
+          # Overlay our MT6833 SoC layer
+          cp -r xnu_kernel_mediatek_mt6833/config/* "$D/xnu/config/"
+          cp -r xnu_kernel_mediatek_mt6833/pexpert/* "$D/xnu/pexpert/"
+          cat xnu_kernel_mediatek_mt6833/makedefs/MakeInc.boards >> "$D/xnu/makedefs/MakeInc.boards"
+          sed -i '' 's/^my \$BUILDER=`whoami`;/my $BUILDER="openmapple";/' "$D/xnu/config/newvers.pl"
+          for d in bsd/pthread/libpthread_staged bsd/hfs_staged; do
+            mkdir -p "$D/xnu/$d"
+            cp "$(xcrun --sdk macosx --show-sdk-path)/usr/include/TargetConditionals.h" "$D/xnu/$d/"
+          done
+
+      - name: Build XNU 11215 DEVELOPMENT ARM64 MT6833
+        run: |
+          D="$RUNNER_TEMP/dxb"
+          export KDKROOT=$(ls -d /Library/Developer/KDKs/KDK_15.3*.kdk | head -1)
+          export RC_NONARCH_CFLAGS="-ffile-prefix-map=$D=/openmapple"
+          cd "$D"
+          set -o pipefail
+          MACOS_VERSION=15.3 KERNEL_CONFIG=DEVELOPMENT MACHINE_CONFIG=MT6833 ARCH_CONFIG=ARM64 \
+            bash build.sh 2>&1 | tee "$RUNNER_TEMP/xnu-build.log" || {
+              echo "=== First compiler/linker errors ==="
+              grep -E 'error:|Undefined symbols|ld: ' "$RUNNER_TEMP/xnu-build.log" | head -n 40 || true
+              exit 1
+            }
+          K=$(ls "$D"/build/xnu.obj/kernel.development.* 2>/dev/null | grep -v -E '\.(dSYM|unstripped)$' | head -1)
+          echo "Built kernel: $K"
+          mkdir -p "$RUNNER_TEMP/out"
+          cp "$K" "$RUNNER_TEMP/out/kernel.development.mt6833"
+          ls -lh "$RUNNER_TEMP/out/kernel.development.mt6833"
+
+      - name: Generate camellia.adt and pack MAPPLEPL payload (xnu-camellia.bin)
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          python3 xnu_device_xiaomi_camellia/tools/adt.py "$RUNNER_TEMP/out/camellia.adt"
+          python3 "$RUNNER_TEMP/src/mapple_build/tools/mkpayload.py" \
+            "$RUNNER_TEMP/out/kernel.development.mt6833" \
+            "$RUNNER_TEMP/out/camellia.adt" \
+            "$RUNNER_TEMP/out/xnu-camellia.bin" \
+            --cmdline "cpus=1 mp_conlog=1 mp_fb_noconsole=0 mp_ufsrw=0 mp_rootrw=0 mp_cpufreq=0 mp_gpu=0 mp_therm=0 mp_wifi=0 mp_bt_steps=0 mp_audio_steps=0 mp_touch=0 mp_keys=0"
+          ls -lh "$RUNNER_TEMP/out/"
+
+      - name: Upload XNU build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: camellia-xnu-build-log
+          path: ${{ runner.temp }}/xnu-build.log
+          retention-days: 7
+
+      - name: Upload camellia XNU kernel & MAPPLEPL payload
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: camellia-xnu-mt6833
+          path: |
+            ${{ runner.temp }}/out/kernel.development.mt6833
+            ${{ runner.temp }}/out/camellia.adt
+            ${{ runner.temp }}/out/xnu-camellia.bin
+          retention-days: 30
