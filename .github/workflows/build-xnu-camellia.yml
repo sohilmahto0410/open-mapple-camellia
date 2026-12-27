@@ -21,7 +21,19 @@ jobs:
 
       - name: Install host build deps (jq, cmake, ninja, bash)
         run: |
-          brew install jq cmake ninja bash
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          export HOMEBREW_NO_INSTALL_CLEANUP=1
+          export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          MISSING=""
+          for pkg in jq cmake ninja; do
+            command -v "$pkg" >/dev/null 2>&1 || MISSING="$MISSING $pkg"
+          done
+          BASH_VER=$(bash -c 'echo ${BASH_VERSINFO[0]}')
+          [ "${BASH_VER:-0}" -ge 4 ] 2>/dev/null || MISSING="$MISSING bash"
+          echo "Preinstalled bash major=$BASH_VER; missing:$MISSING"
+          if [ -n "$MISSING" ]; then
+            brew install $MISSING
+          fi
           mkdir -p "$RUNNER_TEMP/bin"
           for t in gum xcodes; do
             printf '#!/bin/sh\nexit 0\n' > "$RUNNER_TEMP/bin/$t"
