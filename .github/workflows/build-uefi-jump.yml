@@ -1,0 +1,102 @@
+name: Build camellia RAM-only modules (camellia_probe.ko + uefi_jump.ko)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-ko:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libssl-dev \
+            libelf-dev gcc-aarch64-linux-gnu clang lld llvm python3 git
+
+      - name: Clone camellia 4.14.357 kernel source & uefi-camellia
+        run: |
+          git clone --depth 1 -b lineage-24.0 \
+            https://github.com/cristidclxvi/android_kernel_xiaomi_camellia.git kernel
+          git clone --depth 1 https://github.com/stanveyjiang/uefi-camellia.git uefi-camellia
+
+      - name: Prepare kernel headers for modules (4.14.357-openela-rc1-flyme)
+        run: |
+          cd kernel
+          # Match exact running vermagic suffix (-flyme)
+          cp arch/arm64/configs/camellian_gl_defconfig .config
+          sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION="-flyme"/' .config
+          grep -q '^CONFIG_LOCALVERSION=' .config || echo 'CONFIG_LOCALVERSION="-flyme"' >> .config
+          make ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
+            OBJCOPY=llvm-objcopy STRIP=llvm-strip \
+            CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
+            olddefconfig modules_prepare
+          # Check generated UTS_RELEASE
+          cat include/generated/utsrelease.h
+
+      - name: Inject exact running kernel symbol CRCs into Module.symvers
+        run: |
+          cat > kernel/Module.symvers <<'SYMVERS'
+          0xad23b9c4	module_layout	vmlinux	EXPORT_SYMBOL
+          0x985558a1	printk	vmlinux	EXPORT_SYMBOL
+          0x310f02ec	memremap	vmlinux	EXPORT_SYMBOL
+          0x9e9fdd9d	memunmap	vmlinux	EXPORT_SYMBOL
+          0xf24b3dfe	__ioremap	vmlinux	EXPORT_SYMBOL
+          0x45a55ec8	__iounmap	vmlinux	EXPORT_SYMBOL
+          0xd6ee688f	vmalloc	vmlinux	EXPORT_SYMBOL
+          0x999e8297	vfree	vmlinux	EXPORT_SYMBOL
+          0x7efefae5	filp_open	vmlinux	EXPORT_SYMBOL
+          0x30eaa2af	filp_close	vmlinux	EXPORT_SYMBOL
+          0x306276e1	kernel_read	vmlinux	EXPORT_SYMBOL
+          0xe007de41	kallsyms_lookup_name	vmlinux	EXPORT_SYMBOL_GPL
+          0x6d4e5e39	bus_find_device_by_name	vmlinux	EXPORT_SYMBOL_GPL
+          0x21bfe14f	put_device	vmlinux	EXPORT_SYMBOL_GPL
+          0x42dc004f	iommu_get_domain_for_dev	vmlinux	EXPORT_SYMBOL_GPL
+          0x1aff5d6b	iommu_iova_to_phys	vmlinux	EXPORT_SYMBOL_GPL
+          0x393d4de9	crc32_le	vmlinux	EXPORT_SYMBOL
+          0xdcb764ad	memset	vmlinux	EXPORT_SYMBOL
+          0x4829a47e	memcpy	vmlinux	EXPORT_SYMBOL
+          0xe1915eaf	param_ops_bool	vmlinux	EXPORT_SYMBOL
+          0x9a444bca	param_ops_charp	vmlinux	EXPORT_SYMBOL
+          0x95e3b88f	param_ops_uint	vmlinux	EXPORT_SYMBOL
+          0xf0fdf6cb	__stack_chk_fail	vmlinux	EXPORT_SYMBOL
+          0x8f678b07	__stack_chk_guard	vmlinux	EXPORT_SYMBOL
+          0xccf8db23	platform_bus_type	vmlinux	EXPORT_SYMBOL_GPL
+          SYMVERS
+
+      - name: Build camellia_probe.ko and self-contained uefi_jump.ko
+        run: |
+          mkdir -p modbuild dist
+          cp camellia_ramboot/camellia_probe.c modbuild/
+          cp uefi-camellia/module/uefi_jump/uefi_jump.c modbuild/uefi_jump_main.c
+          cp camellia_ramboot/camellia_jump_stub.c modbuild/
+          # Remove extern decl clash (included via camellia_jump_stub.c in same TU)
+          sed -i 's/^extern void camellia_jump_to(unsigned long entry);/void camellia_jump_to(unsigned long entry);/' modbuild/uefi_jump_main.c
+          cat > modbuild/uefi_jump_all.c <<'ALL'
+          #include "uefi_jump_main.c"
+          #include "camellia_jump_stub.c"
+          ALL
+          # Avoid duplicate module metadata from stub
+          cat > modbuild/Makefile <<'MF'
+          obj-m += camellia_probe.o uefi_jump_all.o
+          MF
+          make -C kernel M="$PWD/modbuild" ARCH=arm64 \
+            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
+            OBJCOPY=llvm-objcopy STRIP=llvm-strip \
+            CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
+            KBUILD_MODPOST_WARN=1 \
+            modules
+          cp modbuild/camellia_probe.ko dist/camellia_probe.ko
+          cp modbuild/uefi_jump_all.ko dist/uefi_jump.ko
+          modinfo dist/camellia_probe.ko | grep -E "vermagic|depends"
+          modinfo dist/uefi_jump.ko | grep -E "vermagic|depends"
+          ls -lh dist/
+
+      - name: Upload camellia-ram-modules artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: camellia-ram-modules
+          path: dist/*.ko
+          retention-days: 30
