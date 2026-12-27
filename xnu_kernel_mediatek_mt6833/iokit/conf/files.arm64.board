@@ -1,0 +1,2 @@
+# MT6833 (camellia) bring-up stubs, appended to iokit/conf/files.arm64 by the build
+iokit/Kernel/arm/MT6833Stubs.cpp				optional iokitcpp

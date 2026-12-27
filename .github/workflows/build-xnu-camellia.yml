@@ -71,6 +71,15 @@ jobs:
           # Overlay our MT6833 SoC layer
           cp -r xnu_kernel_mediatek_mt6833/config/* "$D/xnu/config/"
           cp -r xnu_kernel_mediatek_mt6833/pexpert/* "$D/xnu/pexpert/"
+          cp -r xnu_kernel_mediatek_mt6833/iokit/* "$D/xnu/iokit/"
+          (cd xnu_kernel_mediatek_mt6833 && find . -name '*.board') | while read -r f; do
+            f="${f#./}"
+            cat "$D/xnu/$f" >> "$D/xnu/${f%.board}"
+            rm "$D/xnu/$f"
+          done
+          # Drop MT6781-only HID drivers that require MT6358PMIC/MTKI2C/MTKGPIO/MTKPwrap
+          # (camellia uses Novatek NVT-ts-spi touch and MT6359P PMIC).
+          sed -i '' -E '/MT6358Keys\.cpp|GT9896\.cpp|ILI7807S\.cpp/s/^/#/' "$D/xnu/iokit/conf/files.arm64"
           cat xnu_kernel_mediatek_mt6833/makedefs/MakeInc.boards >> "$D/xnu/makedefs/MakeInc.boards"
           sed -i '' 's/^my \$BUILDER=`whoami`;/my $BUILDER="openmapple";/' "$D/xnu/config/newvers.pl"
           for d in bsd/pthread/libpthread_staged bsd/hfs_staged; do
@@ -91,7 +100,8 @@ jobs:
               grep -E 'error:|Undefined symbols|ld: ' "$RUNNER_TEMP/xnu-build.log" | head -n 40 || true
               exit 1
             }
-          K=$(ls "$D"/build/xnu.obj/kernel.development.* 2>/dev/null | grep -v -E '\.(dSYM|unstripped)$' | head -1)
+          K=$(find "$D/build/xnu.obj" -maxdepth 2 -name 'kernel.development.*' ! -name '*.dSYM*' ! -name '*.unstripped*' ! -name '*.noctf*' | head -1)
+          [ -n "$K" ] || { echo "ERROR: kernel.development.* not found"; find "$D/build/xnu.obj" -maxdepth 2 -name 'kernel.*'; exit 1; }
           echo "Built kernel: $K"
           mkdir -p "$RUNNER_TEMP/out"
           cp "$K" "$RUNNER_TEMP/out/kernel.development.mt6833"
