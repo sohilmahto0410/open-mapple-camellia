@@ -91,6 +91,28 @@ jobs:
           # Drop MT6781-only HID drivers that require MT6358PMIC/MTKI2C/MTKGPIO/MTKPwrap
           # (camellia uses Novatek NVT-ts-spi touch and MT6359P PMIC).
           sed -i '' -E '/MT6358Keys\.cpp|GT9896\.cpp|ILI7807S\.cpp/s/^/#/' "$D/xnu/iokit/conf/files.arm64"
+          # Enable Open Mapple's built-in early_console pixel stages & panic screen on
+          # camellia's verified linear uncompressed 1088x2400 BGRX framebuffer (0x9C000000).
+          D="$D" python3 - <<'PY'
+          import os
+          p = os.environ["D"] + "/xnu/osfmk/arm64/early_console.h"
+          s = open(p).read()
+          anchor = "#define EARLY_CONSOLE_STAGE0      (0x771b0000 + 2300 * 4320)\n#endif"
+          add = (
+              "#define EARLY_CONSOLE_STAGE0      (0x771b0000 + 2300 * 4320)\n"
+              "#elif defined(MAPPLE_EARLY_CONSOLE) && defined(CAMELLIA_EARLY_CONSOLE)\n"
+              "#define EARLY_CONSOLE             1\n"
+              "#define EARLY_CONSOLE_FB_PHYS     0x9c000000\n"
+              "#define EARLY_CONSOLE_FB_BLOCK    0x9c000000\n"
+              "#define EARLY_CONSOLE_FB_ROWBYTES 4352\n"
+              "#define EARLY_CONSOLE_FB_ROWS     2400\n"
+              "#define EARLY_CONSOLE_STAGE0      (0x9c000000 + 2300 * 4352)\n"
+              "#endif"
+          )
+          assert anchor in s, "early_console.h anchor not found!"
+          open(p, "w").write(s.replace(anchor, add, 1))
+          print("Patched early_console.h with CAMELLIA_EARLY_CONSOLE @ 0x9c000000 (stride 4352)!")
+          PY
           cat xnu_kernel_mediatek_mt6833/makedefs/MakeInc.boards >> "$D/xnu/makedefs/MakeInc.boards"
           sed -i '' 's/^my \$BUILDER=`whoami`;/my $BUILDER="openmapple";/' "$D/xnu/config/newvers.pl"
           for d in bsd/pthread/libpthread_staged bsd/hfs_staged; do
