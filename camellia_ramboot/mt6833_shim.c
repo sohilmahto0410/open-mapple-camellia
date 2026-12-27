@@ -142,6 +142,77 @@ static int eq_str(const volatile uint8_t *a, const char *b)
 	}
 }
 
+/* Swap cpu0.reg with whichever cpuN matches our live MPIDR_EL1 (Aff1:Aff0) so
+ * XNU's boot CPU (state="running", cpu0) always matches the real running core! */
+static void adt_match_boot_cpu(volatile uint8_t *adt, uint32_t adt_size)
+{
+	uint32_t boot_aff = (uint32_t)(rsr("mpidr_el1") & 0xffffULL);
+	if (boot_aff == 0 || adt_size < 16)
+		return;
+	/* Recursive-free walk over direct children of root to find "cpus". */
+	uint32_t off = 0;
+	uint32_t rprops = *(volatile uint32_t *)(adt + off); off += 4;
+	uint32_t rkids  = *(volatile uint32_t *)(adt + off); off += 4;
+	for (uint32_t i = 0; i < rprops && off + 36 <= adt_size; i++) {
+		uint32_t len = *(volatile uint32_t *)(adt + off + 32);
+		off += 36 + ((len + 3U) & ~3U);
+	}
+	for (uint32_t k = 0; k < rkids && off + 8 <= adt_size; k++) {
+		uint32_t np = *(volatile uint32_t *)(adt + off); off += 4;
+		uint32_t nc = *(volatile uint32_t *)(adt + off); off += 4;
+		int is_cpus = 0;
+		for (uint32_t i = 0; i < np && off + 36 <= adt_size; i++) {
+			const volatile uint8_t *key = adt + off;
+			uint32_t len = *(volatile uint32_t *)(adt + off + 32);
+			const volatile uint8_t *val = adt + off + 36;
+			if (eq_str(key, "name") && eq_str(val, "cpus"))
+				is_cpus = 1;
+			off += 36 + ((len + 3U) & ~3U);
+		}
+		if (is_cpus) {
+			volatile uint32_t *cpu0_reg = 0;
+			volatile uint32_t *match_reg = 0;
+			for (uint32_t c = 0; c < nc && off + 8 <= adt_size; c++) {
+				uint32_t cnp = *(volatile uint32_t *)(adt + off); off += 4;
+				uint32_t cnc = *(volatile uint32_t *)(adt + off); off += 4;
+				(void)cnc;
+				volatile uint32_t *regp = 0;
+				for (uint32_t j = 0; j < cnp && off + 36 <= adt_size; j++) {
+					const volatile uint8_t *key = adt + off;
+					uint32_t len = *(volatile uint32_t *)(adt + off + 32);
+					volatile uint8_t *val = adt + off + 36;
+					if (eq_str(key, "reg") && len == 4)
+						regp = (volatile uint32_t *)val;
+					off += 36 + ((len + 3U) & ~3U);
+				}
+				if (regp) {
+					if (c == 0) cpu0_reg = regp;
+					if (*regp == boot_aff) match_reg = regp;
+				}
+			}
+			if (cpu0_reg && match_reg && cpu0_reg != match_reg) {
+				uint32_t tmp = *cpu0_reg;
+				*cpu0_reg = *match_reg;
+				*match_reg = tmp;
+				rlog_kv("boot_cpu_aff_patched", boot_aff);
+			}
+			return;
+		}
+		/* Skip subtree of non-"cpus" root child. */
+		uint32_t pending = nc;
+		while (pending > 0 && off + 8 <= adt_size) {
+			pending--;
+			uint32_t snp = *(volatile uint32_t *)(adt + off); off += 4;
+			uint32_t snc = *(volatile uint32_t *)(adt + off); off += 4;
+			pending += snc;
+			for (uint32_t j = 0; j < snp && off + 36 <= adt_size; j++) {
+				uint32_t len = *(volatile uint32_t *)(adt + off + 32);
+				off += 36 + ((len + 3U) & ~3U);
+			}
+		}
+	}
+}
+
 /* Locate /chosen/random-seed in serialized ADT and mix in fresh cntpct_el0 entropy. */
 static void adt_seed_random(volatile uint8_t *adt, uint32_t adt_size, uint64_t t0, uint64_t t1)
 {
@@ -294,6 +365,7 @@ void shim_main(void)
 	}
 	copy64(adt_pa, PAYLOAD_PA + p->adt_off, p->adt_size);
 	adt_seed_random((volatile uint8_t *)adt_pa, (uint32_t)p->adt_size, t0, cntpct());
+	adt_match_boot_cpu((volatile uint8_t *)adt_pa, (uint32_t)p->adt_size);
 
 	zero64(ba_pa, PAGE_16K);
 	volatile struct boot_args_head *ba = (volatile struct boot_args_head *)ba_pa;
