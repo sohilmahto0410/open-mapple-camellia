@@ -1,0 +1,14 @@
+# Strictly keep vendor/Apple/device-private files out of git
+*.img
+*.bin
+*.dtb
+*.ipsw
+*.dmg
+*.fd
+*.ko
+*.adt
+phone_dump/
+fw-*/
+out/
+__pycache__/
+.DS_Store

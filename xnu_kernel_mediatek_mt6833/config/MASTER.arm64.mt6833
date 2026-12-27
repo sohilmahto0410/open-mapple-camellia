@@ -1,0 +1,9 @@
+# MT6833 (Redmi Note 10T 5G / Note 10 5G, camellia):
+# Derived from xnu_kernel_mediatek_mt6781 MASTER.arm64.mt6781.
+machine		"ARM64"
+cpu		"ARM64"
+# Initial bring-up: safe early console, no PMIC/DVFS/GPU writes until verified on hardware.
+options		MAPPLE_PLATFORM
+options		MAPPLE_EARLY_CONSOLE
+options		MAPPLE_MEM_HOLES
+options		MAPPLE_GICR_WAKE_FIX

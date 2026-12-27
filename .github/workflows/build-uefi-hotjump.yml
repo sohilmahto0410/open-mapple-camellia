@@ -1,0 +1,42 @@
+name: Build camellia UEFI (hot-jump)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-uefi-hotjump:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Clone stanveyjiang/uefi-camellia with pinned submodules
+        run: |
+          git clone --depth 1 --recurse-submodules --shallow-submodules \
+            https://github.com/stanveyjiang/uefi-camellia.git uefi-camellia
+
+      - name: Install build dependencies (clang/lld 18 + Mu deps)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang-18 lld-18 llvm-18 gcc-aarch64-linux-gnu mono-devel \
+            build-essential uuid-dev nasm gettext locales gnupg \
+            ca-certificates python3 python3-git python3-pip python3-venv \
+            curl cpio libdrm-dev git
+          cd uefi-camellia
+          python3 -m pip install -r pip-requirements.txt --break-system-packages
+
+      - name: Build SILICIUM_UEFI-hotjump.fd (base 0xA0000000, stack 0xA0200000)
+        env:
+          CLANGPDB_AARCH64_PREFIX: aarch64-linux-gnu-
+          PATH: /usr/lib/llvm-18/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+        run: |
+          cd uefi-camellia
+          ./build-camellia-hotjump.sh
+          ls -lh dist/SILICIUM_UEFI-hotjump.fd
+          sha256sum dist/SILICIUM_UEFI-hotjump.fd
+
+      - name: Upload SILICIUM_UEFI-hotjump.fd
+        uses: actions/upload-artifact@v4
+        with:
+          name: camellia-uefi-hotjump-fd
+          path: uefi-camellia/dist/SILICIUM_UEFI-hotjump.fd
+          retention-days: 30
