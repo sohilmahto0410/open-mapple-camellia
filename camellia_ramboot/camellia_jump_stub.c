@@ -96,18 +96,15 @@ void camellia_jump_to(unsigned long entry)
 		u64 block = 0x80000000ULL | (1ULL << 10) /* AF */ |
 			    (3ULL << 8) /* SH=IS */ | (norm_idx << 2) | 1ULL;
 		if (t0sz == 25) {
-			/* 39-bit VA, 3-level (L1 = PGD -> L2 = PUD) */
-			pgd[0] = JUMP_PUD_PA | 3ULL;
-			pud[2] = block;
+			/* 39-bit VA, 4K pages: L1 (PGD) index bits [38:30] -> 1 GiB/entry! */
+			/* 0x80000000..0xBFFFFFFF is index 2 directly in PGD! */
+			pgd[2] = block;
 		} else if (t0sz == 16) {
-			/* 48-bit VA, 4-level (L0 -> L1 -> L2) */
-			pgd[0] = JUMP_PUD_PA | 3ULL;
-			pud[0] = JUMP_PUD2_PA | 3ULL;
-			pud2[2] = block;
-		} else {
-			/* Fallback: 3-level */
+			/* 48-bit VA, 4K pages: L0 index [47:39]=0, L1 index [38:30]=2 */
 			pgd[0] = JUMP_PUD_PA | 3ULL;
 			pud[2] = block;
+		} else {
+			pgd[2] = block;
 		}
 	}
 
@@ -118,8 +115,11 @@ void camellia_jump_to(unsigned long entry)
 
 	asm volatile("dsb sy; isb" ::: "memory");
 	asm volatile("msr daifset, #0xf" ::: "memory");
-	/* Switch TTBR0_EL1 to our 1:1 table (ASID 0) */
+	/* Ensure TTBR0 walks are enabled (EPD0=0) and switch TTBR0_EL1 to our 1:1 table */
+	tcr &= ~(1ULL << 7);  /* clear EPD0 */
+	tcr &= ~(1ULL << 22); /* clear A1 (ASID from TTBR0) */
 	asm volatile(
+		"msr tcr_el1, %1\n"
 		"msr ttbr0_el1, %0\n"
 		"isb\n"
 		"tlbi vmalle1\n"
@@ -128,7 +128,7 @@ void camellia_jump_to(unsigned long entry)
 		"ic iallu\n"
 		"dsb sy\n"
 		"isb\n"
-		: : "r"((u64)JUMP_PGD_PA) : "memory");
+		: : "r"((u64)JUMP_PGD_PA), "r"(tcr) : "memory");
 
 	stub_fn = (void (*)(unsigned long))JUMP_STUB_PA;
 	stub_fn(entry);
