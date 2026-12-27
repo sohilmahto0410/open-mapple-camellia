@@ -38,7 +38,7 @@ jobs:
           make ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
             OBJCOPY=llvm-objcopy STRIP=llvm-strip \
             CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
-            LOCALVERSION="-flyme" olddefconfig modules_prepare
+            olddefconfig modules_prepare
           cat include/generated/utsrelease.h
           grep -q '"4.14.357-openela-rc1-flyme"' include/generated/utsrelease.h || {
             echo "ERROR: utsrelease mismatch!"; exit 1;
