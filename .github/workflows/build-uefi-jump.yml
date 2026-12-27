@@ -29,10 +29,12 @@ jobs:
           cp arch/arm64/configs/camellian_gl_defconfig .config
           sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION="-flyme"/' .config
           grep -q '^CONFIG_LOCALVERSION=' .config || echo 'CONFIG_LOCALVERSION="-flyme"' >> .config
-          sed -i 's/^CONFIG_LOCALVERSION_AUTO=.*/# CONFIG_LOCALVERSION_AUTO is not set/' .config
-          echo '# CONFIG_LOCALVERSION_AUTO is not set' >> .config
-          # Ensure EXTRAVERSION contains -openela-rc1 (avoid -g<sha> from git)
-          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL|EXTRAVERSION)' Makefile | head -n 5
+          # Match running kernel (4.14.357-openela-rc1-flyme): NO LTO, NO CFI, NO SCS!
+          for opt in CONFIG_LTO CONFIG_LTO_CLANG CONFIG_CFI_CLANG CONFIG_CFI CONFIG_SHADOW_CALL_STACK CONFIG_LOCALVERSION_AUTO; do
+            sed -i "s/^${opt}=.*/# ${opt} is not set/" .config
+            grep -q "${opt}" .config || echo "# ${opt} is not set" >> .config
+          done
+          echo 'CONFIG_LTO_NONE=y' >> .config
           sed -i 's/^EXTRAVERSION = .*/EXTRAVERSION = -openela-rc1/' Makefile
           touch .scmversion
           make ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
@@ -98,6 +100,10 @@ jobs:
             modules
           cp modbuild/camellia_probe.ko dist/camellia_probe.ko
           cp modbuild/uefi_jump_all.ko dist/uefi_jump.ko
+          # Verify NO CFI jump-table symbols (must match non-CFI running kernel!)
+          if llvm-nm dist/camellia_probe.ko | grep -q cfi_jt; then
+            echo "ERROR: CFI still enabled in camellia_probe.ko!"; exit 1;
+          fi
           modinfo dist/camellia_probe.ko | grep -E "vermagic|depends"
           modinfo dist/uefi_jump.ko | grep -E "vermagic|depends"
           ls -lh dist/
