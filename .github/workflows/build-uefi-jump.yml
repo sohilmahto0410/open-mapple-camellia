@@ -105,8 +105,20 @@ jobs:
               "\twmb();"
           )
           assert old in s, "target snippet not found in uefi_jump_main.c!"
-          open(p, "w").write(s.replace(old, new, 1))
-          print("Patched uefi_jump_main.c for linear uncompressed BGRX8888 scanout!")
+          s = s.replace(old, new, 1)
+          # Fix post-smp_send_stop crash: when contig_fb=1 is already active,
+          # skip the redundant second probe_display_regs() + write_fb_page_map()
+          # (which uses bus_find_device_by_name/mutexes after CPUs are stopped!).
+          old_post = "\t/* Re-capture the live framebuffer now that the other CPUs are stopped. */\n\tfb_ready = probe_display_regs(flush_dcache);"
+          new_post = "\t/* Skip redundant post-stop probe when contig_fb already committed 1 linear run. */\n\tif (!contig_fb) {\n\t\tfb_ready = probe_display_regs(flush_dcache);\n\t}"
+          assert old_post in s, "post-stop probe snippet not found!"
+          s = s.replace(old_post, new_post, 1)
+          old_map = "\tif (!write_fb_page_map(flush_dcache)) {"
+          new_map = "\tif (!contig_fb && !write_fb_page_map(flush_dcache)) {"
+          assert old_map in s, "write_fb_page_map snippet not found!"
+          s = s.replace(old_map, new_map, 1)
+          open(p, "w").write(s)
+          print("Patched uefi_jump_main.c for linear uncompressed BGRX8888 scanout + safe post-SMP-stop jump!")
           PY
           cat > modbuild/uefi_jump_all.c <<'ALL'
           #include "uefi_jump_main.c"
