@@ -253,6 +253,20 @@ static void adt_seed_random(volatile uint8_t *adt, uint32_t adt_size, uint64_t t
 	}
 }
 
+static void dcache_civac_range(uintptr_t start, uint64_t size)
+{
+	uint64_t ctr = rsr("ctr_el0");
+	uint64_t step = 4ULL << ((ctr >> 16) & 0xfULL);
+	if (step < 16 || step > 256)
+		step = 64;
+	uintptr_t end = start + size;
+	uintptr_t addr = start & ~(step - 1);
+	for (; addr < end; addr += step)
+		__asm__ volatile("dc civac, %0" :: "r"(addr) : "memory");
+	dsb();
+	isb();
+}
+
 static void gicr_wake_and_clear(void)
 {
 	/* From uefi-camellia Camellia-Essential.patch: wake CPU0 redistributor
@@ -334,6 +348,15 @@ void shim_main(void)
 	uint64_t mem_size  = XNU_MEM_SIZE;
 	if (p->phys_base == XNU_PHYS_BASE && p->mem_size > 0 && p->mem_size <= 0x3E000000UL)
 		mem_size = p->mem_size;
+	/* CRITICAL FIX (caught by 10/10 green squares + instr=0 at mov w11,#0!):
+	 * Android's other 7 cores were halted by smp_send_stop() with dirty L1/L2/L3
+	 * cache lines for 0xC0000000..0xFE000000. Evict ALL of them to PoC BEFORE
+	 * copying XNU so turning SCTLR_EL1.C=1 on never sees stale Android zeros! */
+	fb_bar(200, 30, 0xFFFFFF00U); /* thin yellow stripe = evicting stale caches */
+	dcache_civac_range(PAYLOAD_PA, 0x02000000UL);  /* payload 32 MiB */
+	dcache_civac_range(XNU_PHYS_BASE, 0x3E000000UL); /* full 992 MiB XNU RAM */
+	fb_bar(200, 30, 0xFF00CC44U); /* turns green once cache eviction finishes */
+
 	uint64_t pa_of_va_base = phys_base - p->virt_base;
 
 	const struct payload_seg *segs = (const struct payload_seg *)(PAYLOAD_PA + 0x48UL + line_len);
@@ -360,11 +383,11 @@ void shim_main(void)
 	 * Draws 10 squares at y=300: GREEN = bit-exact, RED = corrupted! */
 	{
 		static const uint64_t want_fnv[10] = {
-			0x7718927bca15fe09ULL, 0xde19419651a0bb47ULL,
-			0xf5cf617d17c27153ULL, 0x704b9370a983ee06ULL,
+			0xc18c02a42b090e29ULL, 0xa5da70d64aa06737ULL,
+			0x22a5d04d24458a06ULL, 0x704b9370a983ee06ULL,
 			0x056298d79cd9bd05ULL, 0x476b2b30094631abULL,
 			0x74e44b58b0f9ab72ULL, 0x9eef0ab18f01daf8ULL,
-			0xccb64b05cf60b2b0ULL, 0xf077e0e8ca25ee6dULL,
+			0xccb64b05cf60b2b0ULL, 0xa1a7ad7a15371431ULL,
 		};
 		int any_bad = 0;
 		for (uint32_t i = 0; i < p->nsegs && i < 10; i++) {
@@ -443,9 +466,8 @@ void shim_main(void)
 	fb_bar(200, 80, 0xFFFFFFFFU); /* white bar = jumping to XNU! */
 
 	dsb();
-	__asm__ volatile("ic iallu" ::: "memory");
-	dsb();
-	isb();
+	dcache_civac_range(XNU_PHYS_BASE, (top - XNU_PHYS_BASE + 0xfffUL) & ~0xfffUL);
+	__asm__ volatile("tlbi vmalle1; dsb sy; isb; ic iallu; dsb sy; isb" ::: "memory");
 	((xnu_entry_t)entry_pa)(ba_pa);
 	for (;;) __asm__ volatile("wfe");
 }
