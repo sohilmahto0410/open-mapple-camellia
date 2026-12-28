@@ -325,13 +325,25 @@ jobs:
           open(fb, "w").write(fbs)
           print("Enabled AppleCLCD (MappleFramebuffer.cpp) for MT6833!")
 
-          # Enable MTKEINT (apirq@1000b000, SPI 0xd4) for MT6833 so NVTTS & future PMIC keys get IRQs.
+          # Enable MTKEINT (apirq@1000b000, SPI 0xd4) for MT6833, masking & acking
+          # all 151 lines BEFORE enabling parent level-high INTID 212 so stale Linux
+          # EINT state cannot storm CPU 0 at IOKitInitializeTime!
           ei = root + "/iokit/Kernel/arm/MTKEINT.cpp"
           eis = open(ei).read()
           if "#if defined(MT6781)" in eis:
               eis = eis.replace("#if defined(MT6781)", "#if defined(MT6781) || defined(ARM64_BOARD_CONFIG_MT6833)", 1)
-              open(ei, "w").write(eis)
-              print("Enabled MTKEINT.cpp for MT6833!")
+          eint_anchor = "\t/* Our line into the GIC: primary interrupt context, dispatched below. */"
+          assert eis.count(eint_anchor) == 1, "MTKEINT anchor not found!"
+          eint_fix = (
+              "\tfor (unsigned int w = 0; w < 5; w++) {\n"
+              "\t\twr32(EINT_MASK_SET + 4u * w, 0xFFFFFFFFu);\n"
+              "\t\twr32(EINT_ACK + 4u * w, 0xFFFFFFFFu);\n"
+              "\t}\n"
+              "\t/* Our line into the GIC: primary interrupt context, dispatched below. */"
+          )
+          eis = eis.replace(eint_anchor, eint_fix, 1)
+          open(ei, "w").write(eis)
+          print("Enabled & hardened MTKEINT.cpp (mask+ack all 151 lines before INTID 212)!")
 
           # Register NVTTS matching entry in KernelConfigTables.cpp for novatek,NVT-ts-spi.
           kct = root + "/iokit/KernelConfigTables.cpp"
@@ -356,8 +368,9 @@ jobs:
           else:
               print("WARNING: MappleHIDTouch anchor not found in KernelConfigTables.cpp")
 
-          # Add kprintf breadcrumbs around MappleCPU::startAll / startCPU so cpus=8
-          # prints exact PSCI CPU_ON / alive status straight to screen (before usb_link starts!).
+          # Add lockless early_console_mark() + kprintf breadcrumbs in MappleCPU.cpp
+          # and kernel_bootstrap_thread so cpus>1 prints the EXACT stall line on screen
+          # (zero locks, zero serial_init, zero usb_link needed!).
           mc = root + "/iokit/Kernel/arm/MappleCPU.cpp"
           if os.path.exists(mc):
               mcs = open(mc).read()
@@ -373,8 +386,49 @@ jobs:
                   'IOLog("CPU: requested=%u selected=%u (limit=%u)\\n",',
                   'kprintf("CPU: requested=%u selected=%u (limit=%u)\\n",',
               )
+              # Direct lockless framebuffer stage marks right around PSCI CPU_ON
+              # (read exact prototype from early_console.h so there's zero C++ mismatch!)
+              if "early_console_mark" not in mcs:
+                  import re as _re
+                  ech = open(root + "/osfmk/arm64/early_console.h").read()
+                  pm = _re.search(r"void\s+early_console_mark\s*\([^)]*\)\s*;", ech)
+                  proto = ('extern "C" ' + pm.group(0) + "\n") if pm else ""
+                  inc_anchor = "#include <IOKit/IOLib.h>\n"
+                  if proto and inc_anchor in mcs:
+                      mcs = mcs.replace(inc_anchor, inc_anchor + proto, 1)
+                      mcs = mcs.replace(
+                          'kprintf("CPU: requested=%u selected=%u (limit=%u)\\n",',
+                          'early_console_mark(28, "MappleCPU startAll"); kprintf("CPU: requested=%u selected=%u (limit=%u)\\n",',
+                          1,
+                      )
+                      mcs = mcs.replace(
+                          'kprintf("CPU: cpu=%u CPU_ON target=0x%x entry_pa=0x%llx context=%u\\n",',
+                          'early_console_mark(29, "PSCI CPU_ON pre"); kprintf("CPU: cpu=%u CPU_ON target=0x%x entry_pa=0x%llx context=%u\\n",',
+                          1,
+                      )
+                      mcs = mcs.replace(
+                          'kprintf("CPU: cpu=%u PSCI CPU_ON rc=%d\\n",',
+                          'early_console_mark(30, "PSCI CPU_ON post"); kprintf("CPU: cpu=%u PSCI CPU_ON rc=%d\\n",',
+                          1,
+                      )
+                      print("Added early_console_mark using exact prototype:", proto.strip())
               open(mc, "w").write(mcs)
-              print("Patched MappleCPU.cpp to print PSCI CPU_ON via kprintf!")
+              print("Patched MappleCPU.cpp with early_console_mark + kprintf!")
+
+          # Add lockless stage marks in startup.c around EARLY_BOOT -> PE_init_iokit -> vnguard
+          su = root + "/osfmk/kern/startup.c"
+          if os.path.exists(su):
+              sus = open(su).read()
+              if "early_console_mark" in sus:
+                  reps_su = [
+                      ("\tPE_init_iokit();\n", '\tearly_console_mark(25, "pre PE_init_iokit");\n\tPE_init_iokit();\n\tearly_console_mark(26, "post PE_init_iokit");\n'),
+                      ("\tml_set_interrupts_enabled(TRUE);\n", '\tml_set_interrupts_enabled(TRUE);\n\tearly_console_mark(27, "IRQs on");\n'),
+                  ]
+                  for o, n in reps_su:
+                      if sus.count(o) == 1:
+                          sus = sus.replace(o, n, 1)
+                          print("Patched startup.c:", o.strip())
+                  open(su, "w").write(sus)
 
           # Feed all console output into MT6833's 128 KiB RAM ring buffer so
           # usb_link.c streams the complete boot log from byte 0 over USB.
