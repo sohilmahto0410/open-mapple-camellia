@@ -246,7 +246,7 @@ def build_adt() -> bytes:
             ("interrupts", u32(32 + 0xd4, 4)),
         ]),
         # Novatek NT36672C SPI4 touch (cust_mt6833_touch_nt36xxx.dtsi + live.dtb).
-        # Bit-banged SPI4 GPIOs (MO=13, MI=12, CLK=97, CS=98), EINT 14 level low.
+        # Bit-banged SPI4 GPIOs (MO=13, MI=12, CLK=97, CS=98), EINT 14 Edge Falling.
         pack_node("touch", [
             next_ph(),
             ("compatible", cstr("novatek,NVT-ts-spi")),
@@ -254,7 +254,13 @@ def build_adt() -> bytes:
             ("panel-size", u32(1080, 2400)),
             ("event-buf", u32(0x21C00)),
             ("interrupt-parent", u32(eint_ph)),
-            ("interrupts", u32(14, 8)),
+            ("interrupts", u32(14, 2)),  # IRQ_TYPE_EDGE_FALLING (live: mt-eint 14 Edge NVT-ts)
+        ]),
+        # Read-only MT6359P Power + Volume Up keys via pwrap@10026000 SWINF_2.
+        pack_node("pmic-keys", [
+            next_ph(),
+            ("compatible", cstr("mediatek,mt6359-keys")),
+            ("reg", io(0x10026000, 0x1000)),
         ]),
     ])
 

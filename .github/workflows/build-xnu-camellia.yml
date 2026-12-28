@@ -315,15 +315,24 @@ jobs:
           print("Patched IOKitBSDInit.cpp with rd=usbroot0 hook!")
 
           # Enable AppleCLCD (MappleFramebuffer.cpp) for MT6833 copy mode on
-          # our linear uncompressed 1080x2400 stride-4352 framebuffer (0x9C000000).
+          # our linear uncompressed 1080x2400 stride-4352 framebuffer (0x9C000000),
+          # and add mp_fb_alwayson=1 boot-arg to ignore RequestPowerChange(0).
           fb = root + "/iokit/Kernel/arm/MappleFramebuffer.cpp"
           fbs = open(fb).read()
           old_fb = "#if defined(MT6781)\n"
           new_fb = "#if defined(MT6781) || defined(ARM64_BOARD_CONFIG_MT6833)\n"
           assert fbs.count(old_fb) == 1, "MappleFramebuffer.cpp guard count != 1!"
           fbs = fbs.replace(old_fb, new_fb, 1)
+          old_pwr = "\t\t\tbool off = args->scalarInput[0] == 0;\n"
+          new_pwr = (
+              "\t\t\tuint32_t _alwayson = 0;\n"
+              "\t\t\tPE_parse_boot_argn(\"mp_fb_alwayson\", &_alwayson, sizeof(_alwayson));\n"
+              "\t\t\tbool off = _alwayson ? false : (args->scalarInput[0] == 0);\n"
+          )
+          assert fbs.count(old_pwr) == 1, "MappleFramebuffer.cpp RequestPowerChange anchor count != 1!"
+          fbs = fbs.replace(old_pwr, new_pwr, 1)
           open(fb, "w").write(fbs)
-          print("Enabled AppleCLCD (MappleFramebuffer.cpp) for MT6833!")
+          print("Enabled AppleCLCD (MappleFramebuffer.cpp) + mp_fb_alwayson boot-arg for MT6833!")
 
           # Enable MTKEINT (apirq@1000b000, SPI 0xd4) for MT6833, masking & acking
           # all 151 lines BEFORE enabling parent level-high INTID 212 so stale Linux
@@ -361,10 +370,15 @@ jobs:
                   "     'IOProviderClass' = IOPlatformDevice;"
                   "     'IONameMatch'     = 'novatek,NVT-ts-spi';"
                   "   },"
+                  "   {"
+                  "     'IOClass'         = MT6359Keys;"
+                  "     'IOProviderClass' = IOPlatformDevice;"
+                  "     'IONameMatch'     = 'mediatek,mt6359-keys';"
+                  "   },"
               )
               kcs = kcs[:brace_end + 2] + entry + kcs[brace_end + 2:]
               open(kct, "w").write(kcs)
-              print("Registered NVTTS in KernelConfigTables.cpp!")
+              print("Registered NVTTS and MT6359Keys in KernelConfigTables.cpp!")
           else:
               print("WARNING: MappleHIDTouch anchor not found in KernelConfigTables.cpp")
 
