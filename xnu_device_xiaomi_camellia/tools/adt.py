@@ -225,16 +225,17 @@ def build_adt() -> bytes:
             ("canvas-height", u32(2436)),
         ]),
         # Verified live on M2103K19C (phone_dump/live.dtb):
-        # kp@10010000 SPI 0x4a (74) edge rising; kpd-hw-init-map[0]=0x72 (Volume Down).
+        # kp@10010000 GIC_SPI 0x4a (74) -> INTID 32 + 74 = 106 (edge rising);
+        # kpd-hw-init-map[0]=0x72 (Volume Down).
         pack_node("keypad", [
             next_ph(),
             ("compatible", cstr("mediatek,mt6781-keypad")),
             ("reg", io(0x10010000, 0x1000)),
             ("interrupt-parent", u32(gic_ph)),
-            ("interrupts", u32(0x4a, 1)),
+            ("interrupts", u32(32 + 0x4a, 1)),
             ("keymap", u32(0, 0xEA)),
         ]),
-        # apirq@1000b000 SPI 0xd4 (212) level high.
+        # apirq@1000b000 GIC_SPI 0xd4 (212) -> INTID 32 + 212 = 244 (level high).
         pack_node("eint", [
             ("AAPL,phandle", u32(eint_ph)),
             ("compatible", cstr("mediatek,mt6781-eint")),
@@ -242,7 +243,7 @@ def build_adt() -> bytes:
             ("interrupt-controller", b""),
             ("#interrupt-cells", u32(2)),
             ("interrupt-parent", u32(gic_ph)),
-            ("interrupts", u32(0xd4, 4)),
+            ("interrupts", u32(32 + 0xd4, 4)),
         ]),
         # Novatek NT36672C SPI4 touch (cust_mt6833_touch_nt36xxx.dtsi + live.dtb).
         # Bit-banged SPI4 GPIOs (MO=13, MI=12, CLK=97, CS=98), EINT 14 level low.
