@@ -1,6 +1,13 @@
 /*
  * RAM-only USB block-streaming RPC (vblk) for bsd/dev/mapple_usbroot.c.
  * Spliced into bsd/dev/usb_link.c at build time so zero bytes touch phone flash.
+ *
+ * Framing (prevents ANY stale-packet desync or sector shift):
+ *   Phone -> Mac ('B', 20 B): struct vl_blk_req { op, pad, flags, seq, off, len }
+ *   Phone -> Mac ('D', <=508 B): raw write bytes for active 'W' request
+ *   Mac -> Phone ('R' reply, 12 + payload B): { u32 seq, u32 off, u32 len, data }
+ *   Mac -> Phone ('S' reply, 8 B): u64 image_size_bytes
+ *   Mac -> Phone ('W' reply, 4 B): u32 ack_seq
  */
 struct vl_blk_req {
 	uint8_t  op;
@@ -8,6 +15,12 @@ struct vl_blk_req {
 	uint16_t flags;
 	uint32_t seq;
 	uint64_t off;
+	uint32_t len;
+} __attribute__((packed));
+
+struct vl_blk_hdr {
+	uint32_t seq;
+	uint32_t off;
 	uint32_t len;
 } __attribute__((packed));
 
@@ -57,7 +70,7 @@ vblk_exec(uint8_t op, uint64_t off, void *buf, uint32_t len, uint64_t *size_out)
 		vblk.send_req = true;
 		vblk.active = true;
 		wakeup(&vl.sleep_chan);
-		struct timespec ts = { .tv_sec = (op == 'S') ? 2 : 5, .tv_nsec = 0 };
+		struct timespec ts = { .tv_sec = (op == 'S') ? 2 : 30, .tv_nsec = 0 };
 		while (!vblk.done) {
 			int werr = msleep(&vblk.done, &vblk_mtx, PRIBIO, "vblk", &ts);
 			if (werr == EWOULDBLOCK) {
@@ -143,25 +156,29 @@ vblk_rx_one(void)
 		return false;
 	}
 	if (vblk.op == 'R') {
-		uint32_t take = MIN(n, vblk.len - vblk.got);
-		if (take > 0) {
-			vl_fifo_read(1, vblk.buf + vblk.got, take);
-			vblk.got += take;
-		} else {
-			uint8_t dummy[64];
-			while (n > 0) {
-				uint32_t k = MIN(n, (uint32_t)sizeof(dummy));
-				vl_fifo_read(1, dummy, k);
-				n -= k;
-			}
+		uint8_t pkt[512];
+		if (n > sizeof(pkt)) {
+			n = sizeof(pkt);
+		}
+		if (n > 0) {
+			vl_fifo_read(1, pkt, n);
 		}
 		wr16(vl.musb, MUSB_RXCSR, 0);
 		vl.rx_pkts++;
-		if (vblk.got >= vblk.len) {
-			vblk.active = false;
-			vblk.err = 0;
-			vblk.done = true;
-			wakeup(&vblk.done);
+		if (n >= sizeof(struct vl_blk_hdr)) {
+			struct vl_blk_hdr hdr;
+			memcpy(&hdr, pkt, sizeof(hdr));
+			if (hdr.seq == vblk.seq && hdr.len <= n - sizeof(hdr) &&
+			    hdr.off <= vblk.len && hdr.len <= vblk.len - hdr.off) {
+				memcpy(vblk.buf + hdr.off, pkt + sizeof(hdr), hdr.len);
+				vblk.got += hdr.len;
+				if (vblk.got >= vblk.len) {
+					vblk.active = false;
+					vblk.err = 0;
+					vblk.done = true;
+					wakeup(&vblk.done);
+				}
+			}
 		}
 		lck_mtx_unlock(&vblk_mtx);
 		return true;
