@@ -1,0 +1,2 @@
+# MT6833 (camellia) RAM-only USB block-streaming root device (usbroot0)
+bsd/dev/mapple_usbroot.c			standard

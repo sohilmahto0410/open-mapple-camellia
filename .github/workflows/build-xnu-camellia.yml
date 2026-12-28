@@ -79,10 +79,11 @@ jobs:
             cat "$D/xnu/$f" >> "$D/xnu/${f%.board}"
             rm "$D/xnu/$f"
           done
-          # Overlay our MT6833 SoC layer
+          # Overlay our MT6833 SoC layer (including bsd/dev/mapple_usbroot.c)
           cp -r xnu_kernel_mediatek_mt6833/config/* "$D/xnu/config/"
           cp -r xnu_kernel_mediatek_mt6833/pexpert/* "$D/xnu/pexpert/"
           cp -r xnu_kernel_mediatek_mt6833/iokit/* "$D/xnu/iokit/"
+          cp -r xnu_kernel_mediatek_mt6833/bsd/* "$D/xnu/bsd/"
           (cd xnu_kernel_mediatek_mt6833 && find . -name '*.board') | while read -r f; do
             f="${f#./}"
             cat "$D/xnu/$f" >> "$D/xnu/${f%.board}"
@@ -182,8 +183,255 @@ jobs:
           )
           assert us.count(old_infra) == 1, "usb_link.c infra anchor not found!"
           us = us.replace(old_infra, new_infra, 1)
+
+          # Add RAM-only USB block-streaming RPC (vblk) for bsd/dev/mapple_usbroot.c.
+          vblk_code = r'''
+struct vl_blk_req {
+	uint8_t  op;
+	uint8_t  pad;
+	uint16_t flags;
+	uint32_t seq;
+	uint64_t off;
+	uint32_t len;
+} __attribute__((packed));
+
+LCK_GRP_DECLARE(vblk_grp, "mp_vblk");
+LCK_MTX_DECLARE(vblk_mtx, &vblk_grp);
+
+static struct {
+	bool     active;
+	bool     send_req;
+	bool     done;
+	uint8_t  op;
+	uint32_t seq;
+	uint64_t off;
+	uint32_t len;
+	uint32_t sent;
+	uint32_t got;
+	uint8_t *buf;
+	uint8_t  ack[8];
+	uint64_t size_out;
+	int      err;
+} vblk;
+
+int usblink_blk_size(uint64_t *size_out);
+int usblink_blk_rw(uint8_t op, uint64_t off, void *buf, uint32_t len);
+
+static int
+vblk_exec(uint8_t op, uint64_t off, void *buf, uint32_t len, uint64_t *size_out)
+{
+	if (!vl.musb) {
+		return ENXIO;
+	}
+	int max_tries = (op == 'S') ? 1 : 6;
+	for (int attempt = 0; attempt < max_tries; attempt++) {
+		while (!vl.configured) {
+			vl_sleep_ms(100);
+		}
+		lck_mtx_lock(&vblk_mtx);
+		vblk.op = op;
+		vblk.seq++;
+		vblk.off = off;
+		vblk.len = len;
+		vblk.sent = 0;
+		vblk.got = 0;
+		vblk.buf = (uint8_t *)buf;
+		vblk.err = 0;
+		vblk.done = false;
+		vblk.send_req = true;
+		vblk.active = true;
+		wakeup(&vl.sleep_chan);
+		struct timespec ts = { .tv_sec = (op == 'S') ? 2 : 5, .tv_nsec = 0 };
+		while (!vblk.done) {
+			int werr = msleep(&vblk.done, &vblk_mtx, PRIBIO, "vblk", &ts);
+			if (werr == EWOULDBLOCK) {
+				vblk.active = false;
+				vblk.send_req = false;
+				vblk.err = ETIMEDOUT;
+				vblk.done = true;
+			}
+		}
+		int err = vblk.err;
+		if (err == 0 && op == 'S' && size_out) {
+			*size_out = vblk.size_out;
+		}
+		lck_mtx_unlock(&vblk_mtx);
+		if (err == 0) {
+			return 0;
+		}
+	}
+	return EIO;
+}
+
+int
+usblink_blk_size(uint64_t *size_out)
+{
+	return vblk_exec('S', 0, NULL, 0, size_out);
+}
+
+int
+usblink_blk_rw(uint8_t op, uint64_t off, void *buf, uint32_t len)
+{
+	return vblk_exec(op, off, buf, len, NULL);
+}
+
+static bool
+vblk_tx(uint8_t *pkt, uint32_t room, uint8_t *type_out, uint32_t *n_out)
+{
+	if (!vblk.active) {
+		return false;
+	}
+	lck_mtx_lock(&vblk_mtx);
+	if (!vblk.active) {
+		lck_mtx_unlock(&vblk_mtx);
+		return false;
+	}
+	if (vblk.send_req) {
+		struct vl_blk_req req;
+		req.op = vblk.op;
+		req.pad = 0;
+		req.flags = 0;
+		req.seq = vblk.seq;
+		req.off = vblk.off;
+		req.len = vblk.len;
+		memcpy(pkt + 4, &req, sizeof(req));
+		vblk.send_req = false;
+		*type_out = 'B';
+		*n_out = (uint32_t)sizeof(req);
+		lck_mtx_unlock(&vblk_mtx);
+		return true;
+	}
+	if (vblk.op == 'W' && vblk.sent < vblk.len) {
+		uint32_t n = MIN(room, vblk.len - vblk.sent);
+		memcpy(pkt + 4, vblk.buf + vblk.sent, n);
+		vblk.sent += n;
+		*type_out = 'D';
+		*n_out = n;
+		lck_mtx_unlock(&vblk_mtx);
+		return true;
+	}
+	lck_mtx_unlock(&vblk_mtx);
+	return false;
+}
+
+static bool
+vblk_rx_one(void)
+{
+	if (!vblk.active) {
+		return false;
+	}
+	uint32_t n = rd16(vl.musb, MUSB_RXCOUNT);
+	lck_mtx_lock(&vblk_mtx);
+	if (!vblk.active) {
+		lck_mtx_unlock(&vblk_mtx);
+		return false;
+	}
+	if (vblk.op == 'R') {
+		uint32_t take = MIN(n, vblk.len - vblk.got);
+		if (take > 0) {
+			vl_fifo_read(1, vblk.buf + vblk.got, take);
+			vblk.got += take;
+		} else {
+			uint8_t dummy[64];
+			while (n > 0) {
+				uint32_t k = MIN(n, (uint32_t)sizeof(dummy));
+				vl_fifo_read(1, dummy, k);
+				n -= k;
+			}
+		}
+		wr16(vl.musb, MUSB_RXCSR, 0);
+		vl.rx_pkts++;
+		if (vblk.got >= vblk.len) {
+			vblk.active = false;
+			vblk.err = 0;
+			vblk.done = true;
+			wakeup(&vblk.done);
+		}
+		lck_mtx_unlock(&vblk_mtx);
+		return true;
+	}
+	if (vblk.op == 'S') {
+		uint32_t take = MIN(n, 8u - vblk.got);
+		if (take > 0) {
+			vl_fifo_read(1, vblk.ack + vblk.got, take);
+			vblk.got += take;
+		}
+		wr16(vl.musb, MUSB_RXCSR, 0);
+		vl.rx_pkts++;
+		if (vblk.got >= 8u) {
+			memcpy(&vblk.size_out, vblk.ack, 8);
+			vblk.active = false;
+			vblk.err = 0;
+			vblk.done = true;
+			wakeup(&vblk.done);
+		}
+		lck_mtx_unlock(&vblk_mtx);
+		return true;
+	}
+	if (vblk.op == 'W') {
+		uint32_t take = MIN(n, 4u - vblk.got);
+		if (take > 0) {
+			vl_fifo_read(1, vblk.ack + vblk.got, take);
+			vblk.got += take;
+		}
+		wr16(vl.musb, MUSB_RXCSR, 0);
+		vl.rx_pkts++;
+		if (vblk.got >= 4u) {
+			uint32_t ack_seq = 0;
+			memcpy(&ack_seq, vblk.ack, 4);
+			vblk.active = false;
+			vblk.err = (ack_seq == vblk.seq) ? 0 : EIO;
+			vblk.done = true;
+			wakeup(&vblk.done);
+		}
+		lck_mtx_unlock(&vblk_mtx);
+		return true;
+	}
+	lck_mtx_unlock(&vblk_mtx);
+	return false;
+}
+'''
+          tx_anchor = "\tuint8_t type;\n\tif (vl.reply_pos < vl.reply_len) {\n"
+          assert us.count(tx_anchor) == 1, "usb_link.c vl_tx anchor not found!"
+          # Insert vblk_code right before vl_tx()
+          vl_tx_def = "static bool\nvl_tx(void)\n"
+          assert us.count(vl_tx_def) == 1, "usb_link.c vl_tx def not found!"
+          us = us.replace(vl_tx_def, vblk_code + "\n" + vl_tx_def, 1)
+          us = us.replace(
+              tx_anchor,
+              "\tuint8_t type;\n\tif (vblk_tx(pkt, room, &type, &n)) {\n\t} else if (vl.reply_pos < vl.reply_len) {\n",
+              1,
+          )
+          rx_anchor = "\tif (vpush.active) {\n"
+          assert us.count(rx_anchor) == 1, "usb_link.c vl_rx anchor not found!"
+          us = us.replace(
+              rx_anchor,
+              "\tif (vblk.active) {\n"
+              "\t\tfor (int i = 0; i < 128 && vblk.active && (rd16(vl.musb, MUSB_RXCSR) & RXCSR_RXPKTRDY); i++) {\n"
+              "\t\t\t(void)vblk_rx_one();\n"
+              "\t\t\tif (i < 127 && vblk.active && !(rd16(vl.musb, MUSB_RXCSR) & RXCSR_RXPKTRDY)) {\n"
+              "\t\t\t\tdelay(5);\n"
+              "\t\t\t}\n"
+              "\t\t}\n"
+              "\t\treturn;\n"
+              "\t}\n"
+              "\tif (vpush.active) {\n",
+              1,
+          )
+          nap_anchor = "\t\tnap = bus_idle ? MIN(nap * 2, 32) : 1;\n\t\tvl_sleep_ms(nap);\n"
+          assert us.count(nap_anchor) == 1, "usb_link.c nap anchor not found!"
+          us = us.replace(
+              nap_anchor,
+              "\t\tif (vblk.active) {\n"
+              "\t\t\tdelay(20);\n"
+              "\t\t\tcontinue;\n"
+              "\t\t}\n"
+              "\t\tnap = bus_idle ? MIN(nap * 2, 32) : 1;\n"
+              "\t\tvl_sleep_ms(nap);\n",
+              1,
+          )
           open(ul, "w").write(us)
-          print("Patched usb_link.c for MT6833 (TPHY_PA=0x11e40000, MUSB_PA=0x11200000)!")
+          print("Patched usb_link.c for MT6833 + vblk USB block-streaming RPC!")
 
           # Add bsd_init() breadcrumbs and launch usblink_probe() right after
           # bsd_autoconf() (before net_init_run / inittodr / waitForMatchingService)
@@ -232,8 +480,44 @@ jobs:
           open(bsd_f, "w").write(bfs)
           print("Patched bsd_init.c with CAMELLIA 1..11 breadcrumbs + early usblink_probe()!")
 
-          # Keep IOKitBSDInit.cpp clean (usblink_probe now launches in bsd_init()).
-          print("Leaving IOKitBSDInit.cpp unmodified; usblink_probe runs in bsd_init().")
+          # Hook rd=usbroot0 in IOKitBSDInit.cpp (RAM-only USB block-streaming root).
+          bi = root + "/iokit/bsddev/IOKitBSDInit.cpp"
+          bs = open(bi).read()
+          old_bi = "#if defined(MAPPLE_UFS_ROOT)\n"
+          new_bi = (
+              "#if defined(ARM64_BOARD_CONFIG_MT6833)\n"
+              "\tif (strcmp(rdBootVar, \"usbroot0\") == 0) {\n"
+              "\t\textern int mapple_usbroot_rootdev(dev_t *dev);\n"
+              "\t\textern uint64_t mapple_usbroot_bytes(void);\n"
+              "\t\tOSSafeReleaseNULL(matching);\n"
+              "\t\tint usb_err = mapple_usbroot_rootdev(root);\n"
+              "\t\tif (usb_err) {\n"
+              "\t\t\tpanic(\"IOFindBSDRoot: MT6833 usbroot0 unavailable: %d\", usb_err);\n"
+              "\t\t}\n"
+              "\t\tstatic bool disk0_done;\n"
+              "\t\tIOService *disk0 = disk0_done ? NULL : OSTypeAlloc(IOService);\n"
+              "\t\tif (disk0 && disk0->init()) {\n"
+              "\t\t\tdisk0_done = true;\n"
+              "\t\t\tdisk0->setName(\"disk0\");\n"
+              "\t\t\tdisk0->setProperty(kIOBSDNameKey, \"disk0\");\n"
+              "\t\t\tdisk0->setProperty(\"Size\", mapple_usbroot_bytes(), 64);\n"
+              "\t\t\tif (disk0->attach(IOService::getResourceService())) {\n"
+              "\t\t\t\tdisk0->registerService();\n"
+              "\t\t\t}\n"
+              "\t\t}\n"
+              "\t\tOSSafeReleaseNULL(disk0);\n"
+              "\t\tstrlcpy(rootName, rdBootVar, rootNameSize);\n"
+              "\t\tIOLog(\"BSD root: %s, major %d, minor %d\\n\", rootName, major(*root), minor(*root));\n"
+              "\t\t*oflags = 0;\n"
+              "\t\tgoto iofrootx;\n"
+              "\t}\n"
+              "#endif\n\n"
+              "#if defined(MAPPLE_UFS_ROOT)\n"
+          )
+          assert bs.count(old_bi) == 1, "IOKitBSDInit.cpp anchor not found!"
+          bs = bs.replace(old_bi, new_bi, 1)
+          open(bi, "w").write(bs)
+          print("Patched IOKitBSDInit.cpp with rd=usbroot0 hook!")
 
           # Feed all console output into MT6833's 128 KiB RAM ring buffer so
           # usb_link.c streams the complete boot log from byte 0 over USB.
@@ -281,7 +565,7 @@ jobs:
             "$RUNNER_TEMP/out/kernel.development.mt6833" \
             "$RUNNER_TEMP/out/camellia.adt" \
             "$RUNNER_TEMP/out/xnu-camellia.bin" \
-            --cmdline "serial=3 debug=0x14e keepsyms=1 -v cpus=1 mp_conlog=1 mp_fb_noconsole=0 mp_ufsrw=0 mp_rootrw=0 mp_cpufreq=0 mp_gpu=0 mp_therm=0 mp_wifi=0 mp_bt_steps=0 mp_audio_steps=0 mp_touch=0 mp_keys=0 mp_usblink=3 mp_usblink_std=0 mp_usblink_park=1"
+            --cmdline "serial=3 debug=0x14e keepsyms=1 -v cpus=1 mp_conlog=1 mp_fb_noconsole=0 mp_ufsrw=0 mp_rootrw=1 mp_cpufreq=0 mp_gpu=0 mp_therm=0 mp_wifi=0 mp_bt_steps=0 mp_audio_steps=0 mp_touch=0 mp_keys=0 mp_usblink=3 mp_usblink_std=0 mp_usblink_park=0 rd=usbroot0 unentitled_ios_sim_launch=1 ignition_level=1 launchd_unsecure_cache=1"
           RUNNER_TEMP="$RUNNER_TEMP" python3 - <<'PY'
           import os
           p = os.environ["RUNNER_TEMP"] + "/out/xnu-camellia.bin"
