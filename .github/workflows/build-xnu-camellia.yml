@@ -170,40 +170,70 @@ jobs:
           new_ul_end = "#endif /* ARM64_BOARD_CONFIG_MT6781 || ARM64_BOARD_CONFIG_MT6833 */"
           assert old_ul_end in us, "usb_link.c end anchor not found!"
           us = us.replace(old_ul_end, new_ul_end, 1)
+          old_infra = "\tvm_offset_t infra = ml_io_map(INFRA_AO_PA, 0x1000);\n"
+          new_infra = (
+              "\t{\n"
+              "\t\tstatic bool camellia_ul_once;\n"
+              "\t\tif (camellia_ul_once) { return; }\n"
+              "\t\tcamellia_ul_once = true;\n"
+              "\t}\n"
+              "\tprintf(\"USB: mapping INFRA_AO 0x%x...\\n\", INFRA_AO_PA);\n"
+              "\tvm_offset_t infra = ml_io_map(INFRA_AO_PA, 0x1000);\n"
+          )
+          assert us.count(old_infra) == 1, "usb_link.c infra anchor not found!"
+          us = us.replace(old_infra, new_infra, 1)
           open(ul, "w").write(us)
           print("Patched usb_link.c for MT6833 (TPHY_PA=0x11e40000, MUSB_PA=0x11200000)!")
 
-          # Hook usblink_probe() in IOFindBSDRoot before rd=ufsroot0 so USB link
-          # starts strictly RAM-only without touching UFS. With mp_usblink_park=1,
-          # park the main thread so vl_thread stays live for USB logs & commands.
-          bi = root + "/iokit/bsddev/IOKitBSDInit.cpp"
-          bs = open(bi).read()
-          old_bi = "#if defined(MAPPLE_UFS_ROOT)\n"
-          new_bi = (
-              "#if defined(ARM64_BOARD_CONFIG_MT6833)\n"
-              "\t{\n"
-              "\t\textern void usblink_probe(void);\n"
-              "\t\tstatic bool camellia_usblink_done;\n"
-              "\t\tif (!camellia_usblink_done) {\n"
-              "\t\t\tcamellia_usblink_done = true;\n"
-              "\t\t\tusblink_probe();\n"
-              "\t\t}\n"
-              "\t\tuint32_t park = 0;\n"
-              "\t\tPE_parse_boot_argn(\"mp_usblink_park\", &park, sizeof(park));\n"
-              "\t\tif (park) {\n"
-              "\t\t\tprintf(\"USB: parked in IOFindBSDRoot (RAM-only USB link active)\\n\");\n"
-              "\t\t\tfor (;;) {\n"
-              "\t\t\t\tIOSleep(1000);\n"
-              "\t\t\t}\n"
-              "\t\t}\n"
-              "\t}\n"
-              "#endif\n\n"
-              "#if defined(MAPPLE_UFS_ROOT)\n"
-          )
-          assert old_bi in bs, "IOKitBSDInit.cpp MAPPLE_UFS_ROOT anchor not found!"
-          bs = bs.replace(old_bi, new_bi, 1)
-          open(bi, "w").write(bs)
-          print("Patched IOKitBSDInit.cpp with MT6833 usblink_probe() + mp_usblink_park!")
+          # Add bsd_init() breadcrumbs and launch usblink_probe() right after
+          # bsd_autoconf() (before net_init_run / inittodr / waitForMatchingService)
+          # so USB link comes up cleanly and any stall prints the exact call site.
+          bsd_f = root + "/bsd/kern/bsd_init.c"
+          bfs = open(bsd_f).read()
+          reps = [
+              ("\tIOKitInitializeTime();\n", "\tprintf(\"CAMELLIA: 1 pre-IOKitInitializeTime\\n\");\n\tIOKitInitializeTime();\n\tprintf(\"CAMELLIA: 2 post-IOKitInitializeTime\\n\");\n"),
+              ("\tvfsinit();\n", "\tvfsinit();\n\tprintf(\"CAMELLIA: 3 post-vfsinit\\n\");\n"),
+              ("\tmapple_audio_init();\n", "\tmapple_audio_init();\n\tprintf(\"CAMELLIA: 4 post-mapple_audio_init\\n\");\n"),
+              ("\thfs_staged_register();\n", "\thfs_staged_register();\n\tprintf(\"CAMELLIA: 5 post-hfs_staged_register\\n\");\n"),
+              (
+                  "\tbsd_autoconf();\n",
+                  "\tprintf(\"CAMELLIA: 6 pre-bsd_autoconf\\n\");\n"
+                  "\tbsd_autoconf();\n"
+                  "\tprintf(\"CAMELLIA: 7 post-bsd_autoconf\\n\");\n"
+                  "#if defined(ARM64_BOARD_CONFIG_MT6833)\n"
+                  "\t{\n"
+                  "\t\textern void usblink_probe(void);\n"
+                  "\t\tuint64_t _daif = 0, _cntv = 0, _cntp = 0;\n"
+                  "\t\t__asm__ volatile(\"mrs %0, daif\" : \"=r\"(_daif));\n"
+                  "\t\t__asm__ volatile(\"mrs %0, cntv_ctl_el0\" : \"=r\"(_cntv));\n"
+                  "\t\t__asm__ volatile(\"mrs %0, cntpct_el0\" : \"=r\"(_cntp));\n"
+                  "\t\tprintf(\"CAMELLIA: daif=0x%llx cntv_ctl=0x%llx cntpct=0x%llx\\n\", _daif, _cntv, _cntp);\n"
+                  "\t\tusblink_probe();\n"
+                  "\t\tuint32_t _park = 0;\n"
+                  "\t\tPE_parse_boot_argn(\"mp_usblink_park\", &_park, sizeof(_park));\n"
+                  "\t\tif (_park) {\n"
+                  "\t\t\tstatic int _park_chan;\n"
+                  "\t\t\tprintf(\"USB: parked in bsd_init (RAM-only USB link active)\\n\");\n"
+                  "\t\t\tfor (;;) {\n"
+                  "\t\t\t\tassert_wait_timeout((event_t)&_park_chan, THREAD_UNINT, 500, 1000000);\n"
+                  "\t\t\t\tthread_block(THREAD_CONTINUE_NULL);\n"
+                  "\t\t\t}\n"
+                  "\t\t}\n"
+                  "\t}\n"
+                  "#endif\n",
+              ),
+              ("\tnet_init_run();\n", "\tnet_init_run();\n\tprintf(\"CAMELLIA: 8 post-net_init_run\\n\");\n"),
+              ("\tinittodr(0);\n", "\tinittodr(0);\n\tprintf(\"CAMELLIA: 9 post-inittodr\\n\");\n"),
+              ("\t\tsetconf();\n", "\t\tprintf(\"CAMELLIA: 10 pre-setconf\\n\");\n\t\tsetconf();\n\t\tprintf(\"CAMELLIA: 11 post-setconf\\n\");\n"),
+          ]
+          for old_r, new_r in reps:
+              assert bfs.count(old_r) == 1, f"bsd_init.c anchor count!=1 for {old_r!r}"
+              bfs = bfs.replace(old_r, new_r, 1)
+          open(bsd_f, "w").write(bfs)
+          print("Patched bsd_init.c with CAMELLIA 1..11 breadcrumbs + early usblink_probe()!")
+
+          # Keep IOKitBSDInit.cpp clean (usblink_probe now launches in bsd_init()).
+          print("Leaving IOKitBSDInit.cpp unmodified; usblink_probe runs in bsd_init().")
 
           # Feed all console output into MT6833's 128 KiB RAM ring buffer so
           # usb_link.c streams the complete boot log from byte 0 over USB.
@@ -252,6 +282,15 @@ jobs:
             "$RUNNER_TEMP/out/camellia.adt" \
             "$RUNNER_TEMP/out/xnu-camellia.bin" \
             --cmdline "serial=3 debug=0x14e keepsyms=1 -v cpus=1 mp_conlog=1 mp_fb_noconsole=0 mp_ufsrw=0 mp_rootrw=0 mp_cpufreq=0 mp_gpu=0 mp_therm=0 mp_wifi=0 mp_bt_steps=0 mp_audio_steps=0 mp_touch=0 mp_keys=0 mp_usblink=3 mp_usblink_std=0 mp_usblink_park=1"
+          RUNNER_TEMP="$RUNNER_TEMP" python3 - <<'PY'
+          import os
+          p = os.environ["RUNNER_TEMP"] + "/out/xnu-camellia.bin"
+          d = open(p, "rb").read()
+          pad = (-len(d)) % 4096
+          if pad:
+              open(p, "wb").write(d + b"\x00" * pad)
+          print(f"xnu-camellia.bin size={len(d)+pad} (padded +{pad} B)")
+          PY
           ls -lh "$RUNNER_TEMP/out/"
 
       - name: Upload XNU build log on failure
