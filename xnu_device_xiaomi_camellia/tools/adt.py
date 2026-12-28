@@ -166,7 +166,10 @@ def build_adt() -> bytes:
         pack_node(f"cpu{i}", [
             next_ph(),
             ("device_type", cstr("cpu")),
-            ("compatible", cstr("arm,cortex-a76" if i >= 6 else "arm,cortex-a55") + cstr("ARM,v8")),
+            # KernelConfigTables.cpp matches MappleCPU on 'qcom,kryo470';
+            # without it ml_set_max_cpus() is never called and kperf_init_early()
+            # blocks forever in ml_wait_max_cpus() right before bsd_init()!
+            ("compatible", cstr("qcom,kryo470") + cstr("arm,cortex-a76" if i >= 6 else "arm,cortex-a55") + cstr("ARM,v8")),
             ("reg", u32(i << 8)),  # MT6833 MPIDR Aff1=core, Aff0=0
             ("cpu-id", u32(i)),
             ("cluster-id", u32(0)),
