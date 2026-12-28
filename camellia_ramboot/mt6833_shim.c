@@ -14,7 +14,14 @@
 #define PAYLOAD_PA       0x98000000UL
 #define PAYLOAD_MAX      0x04000000UL  /* 64 MiB window [0x98000000..0x9C000000) */
 #define XNU_PHYS_BASE    0xC0000000UL  /* 32 MiB aligned, matches live /proc/iomem */
-#define XNU_MEM_SIZE     0x3DF00000UL  /* 991 MiB; top 1 MiB at 0xFDF00000 is /pram */
+#define XNU_MEM_SIZE     0x7E000000UL  /* 2016 MiB [0xC0000000..0x13E000000); /pram & DPM carved out via MPHOLES1 */
+#define MAPPLE_HOLES_OFF 0x2000UL      /* boot_args page offset read by XNU arm_vm_init.c */
+
+struct mapple_holes {
+	char     magic[8];             /* "MPHOLES1" */
+	uint32_t count, pad;
+	uint64_t range[4][2];          /* [base, end), sorted, 16 KiB aligned */
+};
 
 #define FB_BASE          0x9C000000UL
 #define FB_WIDTH         1080U
@@ -346,15 +353,19 @@ void shim_main(void)
 
 	uint64_t phys_base = XNU_PHYS_BASE;
 	uint64_t mem_size  = XNU_MEM_SIZE;
-	if (p->phys_base == XNU_PHYS_BASE && p->mem_size > 0 && p->mem_size <= 0x3E000000UL)
+	/* Always expose full 2016 MiB [0xC0000000..0x13E000000) with /pram and DPM-reserved
+	 * carved out via MPHOLES1 (verified against live phone_dump/iomem.txt). */
+	if (p->phys_base == XNU_PHYS_BASE && p->mem_size > XNU_MEM_SIZE && p->mem_size <= 0x7E000000UL)
 		mem_size = p->mem_size;
 	/* CRITICAL FIX (caught by 10/10 green squares + instr=0 at mov w11,#0!):
 	 * Android's other 7 cores were halted by smp_send_stop() with dirty L1/L2/L3
-	 * cache lines for 0xC0000000..0xFE000000. Evict ALL of them to PoC BEFORE
-	 * copying XNU so turning SCTLR_EL1.C=1 on never sees stale Android zeros! */
+	 * cache lines for XNU RAM. Evict ALL clean System RAM windows to PoC BEFORE
+	 * copying XNU so turning SCTLR_EL1.C=1 on never sees stale Android zeros!
+	 * Skip 0xFFE60000..0xFFFF0000 (DPM-reserved). */
 	fb_bar(200, 30, 0xFFFFFF00U); /* thin yellow stripe = evicting stale caches */
-	dcache_civac_range(PAYLOAD_PA, 0x02000000UL);  /* payload 32 MiB */
-	dcache_civac_range(XNU_PHYS_BASE, 0x3E000000UL); /* full 992 MiB XNU RAM */
+	dcache_civac_range(PAYLOAD_PA, 0x02000000UL);    /* payload 32 MiB */
+	dcache_civac_range(0xC0000000UL, 0x3FE60000UL);  /* 0xC0000000..0xFFE60000 */
+	dcache_civac_range(0x100000000UL, 0x3E000000UL); /* 0x100000000..0x13E000000 */
 	fb_bar(200, 30, 0xFF00CC44U); /* turns green once cache eviction finishes */
 
 	uint64_t pa_of_va_base = phys_base - p->virt_base;
@@ -383,11 +394,11 @@ void shim_main(void)
 	 * Draws 10 squares at y=300: GREEN = bit-exact, RED = corrupted! */
 	{
 		static const uint64_t want_fnv[10] = {
-			0x25d77ee42fee5889ULL, 0x3419b343ff0b5bd7ULL,
-			0x02c136a4130e9034ULL, 0x2cf80d80fbd93aedULL,
-			0x9b419ff63517ddc9ULL, 0xf8e5abfc9c359ae3ULL,
-			0x8ca9ceaefa1f7fa1ULL, 0xd0e34b620e79981cULL,
-			0xccb64b05cf60b2b0ULL, 0x9af716977f9865ccULL,
+			0xa8029c2d16a88a0aULL, 0x2765f2071b3b414fULL,
+			0x5bf940c75e1e9186ULL, 0x91560e6c8d36048dULL,
+			0x0fe269ab06dfdc09ULL, 0xf8e5abfc9c359ae3ULL,
+			0xbbcf01e74b6116e9ULL, 0xd3b7fb5e3199195cULL,
+			0xccb64b05cf60b2b0ULL, 0xe788aaad63b48184ULL,
 		};
 		int any_bad = 0;
 		for (uint32_t i = 0; i < p->nsegs && i < 10; i++) {
@@ -454,6 +465,16 @@ void shim_main(void)
 	volatile uint64_t *tail = (volatile uint64_t *)(ba_pa + flags_off);
 	tail[0] = 0;                                         /* bootFlags */
 	tail[1] = (p->version == 2) ? 0UL : mem_size;        /* memSizeActual */
+
+	/* Carve out /pram (0xFDF00000..0xFE000000) and live DPM-reserved (0xFFE60000..0xFFFF0000)
+	 * so XNU safely uses ~2013 MiB of RAM across [0xC0000000..0x13E000000)! */
+	volatile struct mapple_holes *mh = (volatile struct mapple_holes *)(ba_pa + MAPPLE_HOLES_OFF);
+	for (int i = 0; i < 8; i++)
+		mh->magic[i] = "MPHOLES1"[i];
+	mh->count = 2U;
+	mh->pad = 0U;
+	mh->range[0][0] = 0x0FDF00000ULL; mh->range[0][1] = 0x0FE000000ULL; /* /pram */
+	mh->range[1][0] = 0x0FFE60000ULL; mh->range[1][1] = 0x0FFFF0000ULL; /* DPM-reserved */
 
 	uintptr_t entry_pa = p->entry_va + pa_of_va_base;
 	rlog_kv("phys_base", phys_base);

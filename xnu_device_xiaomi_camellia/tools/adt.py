@@ -127,6 +127,7 @@ def build_adt() -> bytes:
     ph = iter(range(1, 1000))
     next_ph = lambda: ("AAPL,phandle", u32(next(ph)))
     gic_ph = next(ph)
+    eint_ph = next(ph)
 
     chosen = pack_node("chosen", [
         next_ph(),
@@ -219,11 +220,41 @@ def build_adt() -> bytes:
             next_ph(),
             ("device_type", cstr("display-subsystem")),
             ("compatible", cstr("mapple,display")),
-            ("canvas-width", u32(FB_WIDTH)),
-            ("canvas-height", u32(FB_HEIGHT)),
+            # Must match what AppleCLCD presents (1125x2436 for D321AP iPhone XS).
+            ("canvas-width", u32(1125)),
+            ("canvas-height", u32(2436)),
         ]),
-        # No MT6781-specific peripheral drivers attached during early XNU RAM bring-up;
-        # keep uart0/keypad/pwrap nodes documented with verified relative addresses.
+        # Verified live on M2103K19C (phone_dump/live.dtb):
+        # kp@10010000 SPI 0x4a (74) edge rising; kpd-hw-init-map[0]=0x72 (Volume Down).
+        pack_node("keypad", [
+            next_ph(),
+            ("compatible", cstr("mediatek,mt6781-keypad")),
+            ("reg", io(0x10010000, 0x1000)),
+            ("interrupt-parent", u32(gic_ph)),
+            ("interrupts", u32(0x4a, 1)),
+            ("keymap", u32(0, 0xEA)),
+        ]),
+        # apirq@1000b000 SPI 0xd4 (212) level high.
+        pack_node("eint", [
+            ("AAPL,phandle", u32(eint_ph)),
+            ("compatible", cstr("mediatek,mt6781-eint")),
+            ("reg", io(0x1000b000, 0x1000)),
+            ("interrupt-controller", b""),
+            ("#interrupt-cells", u32(2)),
+            ("interrupt-parent", u32(gic_ph)),
+            ("interrupts", u32(0xd4, 4)),
+        ]),
+        # Novatek NT36672C SPI4 touch (cust_mt6833_touch_nt36xxx.dtsi + live.dtb).
+        # Bit-banged SPI4 GPIOs (MO=13, MI=12, CLK=97, CS=98), EINT 14 level low.
+        pack_node("touch", [
+            next_ph(),
+            ("compatible", cstr("novatek,NVT-ts-spi")),
+            ("spi-gpios", u32(13, 12, 97, 98)),
+            ("panel-size", u32(1080, 2400)),
+            ("event-buf", u32(0x21C00)),
+            ("interrupt-parent", u32(eint_ph)),
+            ("interrupts", u32(14, 8)),
+        ]),
     ])
 
     fbcon = pack_node("mapple-fbcon", [
@@ -277,7 +308,18 @@ def build_adt() -> bytes:
         for cprops, _cch in root_children:
             pdict = {k: v for k, f, v in cprops}
             if pdict.get("name") == b"product\x00":
-                keep = [(k, v) for k, f, v in cprops if not f and k not in ("name", "AAPL,phandle")]
+                caps = {
+                    "app-macho-architecture": cstr("arm64"),
+                    "graphics-featureset-class": cstr("APPLE3"),
+                    "graphics-featureset-fallbacks": cstr("APPLE3v1:APPLE1:GLES2,0"),
+                    "display-corner-radius": u32(38, 1),
+                }
+                drop = ("supports-on-device-siri", "nfc-express", "low-power-express")
+                keep = [
+                    (k, caps.get(k, v))
+                    for k, f, v in cprops
+                    if not f and k not in ("name", "AAPL,phandle") + drop
+                ]
                 children.append(pack_node("product", [next_ph()] + keep))
                 print(f"Merged /product ({len(keep)} props) from {prod_path}", file=sys.stderr)
                 break
