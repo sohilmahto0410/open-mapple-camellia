@@ -276,31 +276,43 @@ static void dcache_civac_range(uintptr_t start, uint64_t size)
 
 static void gicr_wake_and_clear(void)
 {
-	/* From uefi-camellia Camellia-Essential.patch: wake CPU0 redistributor
-	 * and clear private SGI/PPI frame left behind by Linux. */
-	uint64_t mpidr = rsr("mpidr_el1") & 0x00ffffffULL;
-	uint64_t want_aff = (mpidr & 0xff) | (((mpidr >> 8) & 0xff) << 8) | (((mpidr >> 16) & 0xff) << 16);
-	uintptr_t rbase = GICR_BASE;
+	/* Disable, clear-pending, and clear-active ALL leftover Android SPIs on GICD,
+	 * then wake and clear ALL GICv3 redistributors (CPU 0..7) so stale Linux IRQs
+	 * cannot storm CPU 0 or secondary cores when XNU enables interrupts (DAIFClr). */
+	const uintptr_t gicd = 0x0C000000UL;
+	uint32_t dtyper = rd32(gicd + 0x0004);
+	unsigned nregs = (dtyper & 0x1fU) + 1U;
+	if (nregs > 32U) nregs = 32U;
+	for (unsigned r = 1; r < nregs; r++) {
+		wr32(gicd + 0x0180 + 4U * r, 0xffffffffU); /* ICENABLERn */
+		wr32(gicd + 0x0280 + 4U * r, 0xffffffffU); /* ICPENDRn */
+		wr32(gicd + 0x0380 + 4U * r, 0xffffffffU); /* ICACTIVERn */
+	}
+	for (unsigned t = 0; t < 1000000; t++) {
+		if (!(rd32(gicd + 0x0000) & (1U << 31)))
+			break;
+	}
+	dsb();
+	rlog_kv("gicd_cleared_regs", nregs);
+
 	for (unsigned i = 0; i < 8; i++) {
 		uintptr_t rd = GICR_BASE + i * 0x20000UL;
 		uint64_t typer = ((uint64_t)rd32(rd + 0x0c) << 32) | rd32(rd + 0x08);
-		if (((typer >> 32) & 0x00ffffffULL) == want_aff) {
-			rbase = rd;
-			break;
+		uint32_t w = rd32(rd + GICR_WAKER);
+		wr32(rd + GICR_WAKER, w & ~(1U << 1));
+		for (unsigned t = 0; t < 1000000; t++) {
+			if (!(rd32(rd + GICR_WAKER) & (1U << 2)))
+				break;
 		}
+		wr32(rd + GICR_SGI + 0x180, 0xffffffffU); /* ICENABLER0 */
+		wr32(rd + GICR_SGI + 0x280, 0xffffffffU); /* ICPENDR0 */
+		wr32(rd + GICR_SGI + 0x380, 0xffffffffU); /* ICACTIVER0 */
+		if (i == 0)
+			rlog_kv("gicr_woken", rd);
 		if (typer & 0x10)
 			break;
 	}
-	uint32_t w = rd32(rbase + GICR_WAKER);
-	wr32(rbase + GICR_WAKER, w & ~(1U << 1));
-	for (unsigned t = 0; t < 1000000; t++) {
-		if (!(rd32(rbase + GICR_WAKER) & (1U << 2)))
-			break;
-	}
-	wr32(rbase + GICR_SGI + 0x180, 0xffffffffU); /* ICENABLER0 */
-	wr32(rbase + GICR_SGI + 0x280, 0xffffffffU); /* ICPENDR0 */
-	wr32(rbase + GICR_SGI + 0x380, 0xffffffffU); /* ICACTIVER0 */
-	rlog_kv("gicr_woken", rbase);
+	dsb();
 }
 
 void shim_exc(uint64_t slot)

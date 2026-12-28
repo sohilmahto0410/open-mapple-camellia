@@ -368,9 +368,7 @@ jobs:
           else:
               print("WARNING: MappleHIDTouch anchor not found in KernelConfigTables.cpp")
 
-          # Add lockless early_console_mark() + kprintf breadcrumbs in MappleCPU.cpp
-          # and kernel_bootstrap_thread so cpus>1 prints the EXACT stall line on screen
-          # (zero locks, zero serial_init, zero usb_link needed!).
+          # Keep kprintf breadcrumbs in MappleCPU.cpp for SMP bring-up logs.
           mc = root + "/iokit/Kernel/arm/MappleCPU.cpp"
           if os.path.exists(mc):
               mcs = open(mc).read()
@@ -386,49 +384,8 @@ jobs:
                   'IOLog("CPU: requested=%u selected=%u (limit=%u)\\n",',
                   'kprintf("CPU: requested=%u selected=%u (limit=%u)\\n",',
               )
-              # Direct lockless framebuffer stage marks right around PSCI CPU_ON
-              # (read exact prototype from early_console.h so there's zero C++ mismatch!)
-              if "early_console_mark" not in mcs:
-                  import re as _re
-                  ech = open(root + "/osfmk/arm64/early_console.h").read()
-                  pm = _re.search(r"void\s+early_console_mark\s*\([^)]*\)\s*;", ech)
-                  proto = ('extern "C" ' + pm.group(0) + "\n") if pm else ""
-                  inc_anchor = "#include <IOKit/IOLib.h>\n"
-                  if proto and inc_anchor in mcs:
-                      mcs = mcs.replace(inc_anchor, inc_anchor + proto, 1)
-                      mcs = mcs.replace(
-                          'kprintf("CPU: requested=%u selected=%u (limit=%u)\\n",',
-                          'early_console_mark(28, "MappleCPU startAll"); kprintf("CPU: requested=%u selected=%u (limit=%u)\\n",',
-                          1,
-                      )
-                      mcs = mcs.replace(
-                          'kprintf("CPU: cpu=%u CPU_ON target=0x%x entry_pa=0x%llx context=%u\\n",',
-                          'early_console_mark(29, "PSCI CPU_ON pre"); kprintf("CPU: cpu=%u CPU_ON target=0x%x entry_pa=0x%llx context=%u\\n",',
-                          1,
-                      )
-                      mcs = mcs.replace(
-                          'kprintf("CPU: cpu=%u PSCI CPU_ON rc=%d\\n",',
-                          'early_console_mark(30, "PSCI CPU_ON post"); kprintf("CPU: cpu=%u PSCI CPU_ON rc=%d\\n",',
-                          1,
-                      )
-                      print("Added early_console_mark using exact prototype:", proto.strip())
               open(mc, "w").write(mcs)
-              print("Patched MappleCPU.cpp with early_console_mark + kprintf!")
-
-          # Add lockless stage marks in startup.c around EARLY_BOOT -> PE_init_iokit -> vnguard
-          su = root + "/osfmk/kern/startup.c"
-          if os.path.exists(su):
-              sus = open(su).read()
-              if "early_console_mark" in sus:
-                  reps_su = [
-                      ("\tPE_init_iokit();\n", '\tearly_console_mark(25, "pre PE_init_iokit");\n\tPE_init_iokit();\n\tearly_console_mark(26, "post PE_init_iokit");\n'),
-                      ("\tml_set_interrupts_enabled(TRUE);\n", '\tml_set_interrupts_enabled(TRUE);\n\tearly_console_mark(27, "IRQs on");\n'),
-                  ]
-                  for o, n in reps_su:
-                      if sus.count(o) == 1:
-                          sus = sus.replace(o, n, 1)
-                          print("Patched startup.c:", o.strip())
-                  open(su, "w").write(sus)
+              print("Patched MappleCPU.cpp with kprintf breadcrumbs!")
 
           # Feed all console output into MT6833's 128 KiB RAM ring buffer so
           # usb_link.c streams the complete boot log from byte 0 over USB.
@@ -476,7 +433,7 @@ jobs:
             "$RUNNER_TEMP/out/kernel.development.mt6833" \
             "$RUNNER_TEMP/out/camellia.adt" \
             "$RUNNER_TEMP/out/xnu-camellia.bin" \
-            --cmdline "serial=3 debug=0x14e keepsyms=1 -v cpus=1 mp_conlog=1 mp_fb_noconsole=1 mp_fb_scanout=0 mp_fb_blsvc=0 mp_fb_bloff=0 mp_ufsrw=0 mp_rootrw=1 mp_cpufreq=0 mp_gpu=0 mp_therm=0 mp_wifi=0 mp_bt_steps=0 mp_audio_steps=0 mp_touch=2 mp_touch_log=1 mp_keys=1 mp_usblink=3 mp_usblink_std=0 mp_usblink_park=0 rd=usbroot0 unentitled_ios_sim_launch=1 ignition_level=1 launchd_unsecure_cache=1"
+            --cmdline "serial=3 debug=0x14e keepsyms=1 -v cpus=8 mp_conlog=1 mp_fb_noconsole=1 mp_fb_scanout=0 mp_fb_blsvc=0 mp_fb_bloff=0 mp_ufsrw=0 mp_rootrw=1 mp_cpufreq=0 mp_gpu=0 mp_therm=0 mp_wifi=0 mp_bt_steps=0 mp_audio_steps=0 mp_touch=2 mp_touch_log=1 mp_keys=1 mp_usblink=3 mp_usblink_std=0 mp_usblink_park=0 rd=usbroot0 unentitled_ios_sim_launch=1 ignition_level=1 launchd_unsecure_cache=1"
           RUNNER_TEMP="$RUNNER_TEMP" python3 - <<'PY'
           import os
           p = os.environ["RUNNER_TEMP"] + "/out/xnu-camellia.bin"
