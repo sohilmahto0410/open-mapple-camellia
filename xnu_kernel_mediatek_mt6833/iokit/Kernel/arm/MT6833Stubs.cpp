@@ -29,6 +29,11 @@ mapple_ufs_flush_last(void)
 }
 
 WEAK void
+mapple_ufs_safe_clear(void)
+{
+}
+
+WEAK void
 mtk_pmic_poweroff(void)
 {
 }

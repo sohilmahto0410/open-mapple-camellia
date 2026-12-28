@@ -10,6 +10,7 @@ non-zero SOC_BASE, /defaults, /buttons, /mapple-fbcon on linear 0x9C000000,
 Usage: python3 adt.py out.adt
 """
 import hashlib
+import os
 import struct
 import sys
 
@@ -245,6 +246,42 @@ def build_adt() -> bytes:
         ("reg", u64(PANIC_BASE, PANIC_LOG_SIZE)),
     ])
 
+    children = [chosen, defaults, cpu_node, arm_io, fbcon, buttons, pram]
+
+    # Merge real D321AP /product node (from dl/product.adt) so MobileGestalt
+    # and SpringBoard get the genuine iPhone XS identity without storing the
+    # Apple ADT inside git.
+    prod_path = os.environ.get("PRODUCT_ADT", "")
+    if prod_path and os.path.exists(prod_path):
+        # Parse raw ADT node format and extract direct child named "product".
+        buf = open(prod_path, "rb").read()
+        def parse_node(off):
+            nprops, nchildren = struct.unpack_from("<II", buf, off)
+            off += 8
+            props = []
+            for _ in range(nprops):
+                k = buf[off:off+32].split(b"\x00", 1)[0].decode("ascii")
+                sz = struct.unpack_from("<I", buf, off + 32)[0]
+                flags = (sz >> 31) & 1
+                sz &= 0x7fffffff
+                off += 36
+                val = buf[off:off+sz]
+                off += (sz + 3) & ~3
+                props.append((k, flags, val))
+            ch = []
+            for _ in range(nchildren):
+                c, off = parse_node(off)
+                ch.append(c)
+            return (props, ch), off
+        (root_props, root_children), _ = parse_node(0)
+        for cprops, _cch in root_children:
+            pdict = {k: v for k, f, v in cprops}
+            if pdict.get("name") == b"product\x00":
+                keep = [(k, v) for k, f, v in cprops if not f and k not in ("name", "AAPL,phandle")]
+                children.append(pack_node("product", [next_ph()] + keep))
+                print(f"Merged /product ({len(keep)} props) from {prod_path}", file=sys.stderr)
+                break
+
     pad32 = lambda t: t.encode("ascii").ljust(32, b"\x00")
     return pack_node("device-tree", [
         next_ph(),
@@ -260,7 +297,7 @@ def build_adt() -> bytes:
         ("regulatory-model-number", pad32("M2103K19C")),
         ("#address-cells", u32(2)),
         ("#size-cells", u32(2)),
-    ], [chosen, defaults, cpu_node, arm_io, fbcon, buttons, pram])
+    ], children)
 
 
 if __name__ == "__main__":

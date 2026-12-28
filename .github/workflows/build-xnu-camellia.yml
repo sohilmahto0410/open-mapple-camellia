@@ -314,6 +314,17 @@ jobs:
           open(bi, "w").write(bs)
           print("Patched IOKitBSDInit.cpp with rd=usbroot0 hook!")
 
+          # Enable AppleCLCD (MappleFramebuffer.cpp) for MT6833 copy mode on
+          # our linear uncompressed 1080x2400 stride-4352 framebuffer (0x9C000000).
+          fb = root + "/iokit/Kernel/arm/MappleFramebuffer.cpp"
+          fbs = open(fb).read()
+          old_fb = "#if defined(MT6781)\n"
+          new_fb = "#if defined(MT6781) || defined(ARM64_BOARD_CONFIG_MT6833)\n"
+          assert fbs.count(old_fb) == 1, "MappleFramebuffer.cpp guard count != 1!"
+          fbs = fbs.replace(old_fb, new_fb, 1)
+          open(fb, "w").write(fbs)
+          print("Enabled AppleCLCD (MappleFramebuffer.cpp) for MT6833!")
+
           # Feed all console output into MT6833's 128 KiB RAM ring buffer so
           # usb_link.c streams the complete boot log from byte 0 over USB.
           sc = root + "/osfmk/console/serial_console.c"
@@ -360,7 +371,7 @@ jobs:
             "$RUNNER_TEMP/out/kernel.development.mt6833" \
             "$RUNNER_TEMP/out/camellia.adt" \
             "$RUNNER_TEMP/out/xnu-camellia.bin" \
-            --cmdline "serial=3 debug=0x14e keepsyms=1 -v cpus=1 mp_conlog=1 mp_fb_noconsole=0 mp_ufsrw=0 mp_rootrw=1 mp_cpufreq=0 mp_gpu=0 mp_therm=0 mp_wifi=0 mp_bt_steps=0 mp_audio_steps=0 mp_touch=0 mp_keys=0 mp_usblink=3 mp_usblink_std=0 mp_usblink_park=0 rd=usbroot0 unentitled_ios_sim_launch=1 ignition_level=1 launchd_unsecure_cache=1"
+            --cmdline "serial=3 debug=0x14e keepsyms=1 -v cpus=1 mp_conlog=1 mp_fb_noconsole=1 mp_fb_scanout=0 mp_ufsrw=0 mp_rootrw=1 mp_cpufreq=0 mp_gpu=0 mp_therm=0 mp_wifi=0 mp_bt_steps=0 mp_audio_steps=0 mp_touch=0 mp_keys=0 mp_usblink=3 mp_usblink_std=0 mp_usblink_park=0 rd=usbroot0 unentitled_ios_sim_launch=1 ignition_level=1 launchd_unsecure_cache=1"
           RUNNER_TEMP="$RUNNER_TEMP" python3 - <<'PY'
           import os
           p = os.environ["RUNNER_TEMP"] + "/out/xnu-camellia.bin"
