@@ -147,6 +147,63 @@ jobs:
           vs = vs.replace(old_ttb, new_ttb, 1)
           open(avm, "w").write(vs)
           print("Patched arm_vm_init.c with TLBI after early_console_map_final + set_mmu_ttb_alternate!")
+
+          # Enable usb_link.c for MT6833 (camellia): same MUSB (0x11200000),
+          # INFRA_AO (0x10001000), TOPRGU (0x10007000); MT6833 T-PHY is 0x11e40000.
+          ul = root + "/bsd/dev/usb_link.c"
+          us = open(ul).read()
+          old_ul_guard = "#if defined(ARM64_BOARD_CONFIG_MT6781)"
+          new_ul_guard = "#if defined(ARM64_BOARD_CONFIG_MT6781) || defined(ARM64_BOARD_CONFIG_MT6833)"
+          assert old_ul_guard in us, "usb_link.c guard anchor not found!"
+          us = us.replace(old_ul_guard, new_ul_guard, 1)
+          old_tphy = "#define TPHY_PA         0x11ca0000u"
+          new_tphy = (
+              "#if defined(ARM64_BOARD_CONFIG_MT6833)\n"
+              "#define TPHY_PA         0x11e40000u\n"
+              "#else\n"
+              "#define TPHY_PA         0x11ca0000u\n"
+              "#endif"
+          )
+          assert old_tphy in us, "usb_link.c TPHY_PA anchor not found!"
+          us = us.replace(old_tphy, new_tphy, 1)
+          old_ul_end = "#endif /* ARM64_BOARD_CONFIG_MT6781 */"
+          new_ul_end = "#endif /* ARM64_BOARD_CONFIG_MT6781 || ARM64_BOARD_CONFIG_MT6833 */"
+          assert old_ul_end in us, "usb_link.c end anchor not found!"
+          us = us.replace(old_ul_end, new_ul_end, 1)
+          open(ul, "w").write(us)
+          print("Patched usb_link.c for MT6833 (TPHY_PA=0x11e40000, MUSB_PA=0x11200000)!")
+
+          # Hook usblink_probe() in IOFindBSDRoot before rd=ufsroot0 so USB link
+          # starts strictly RAM-only without touching UFS. With mp_usblink_park=1,
+          # park the main thread so vl_thread stays live for USB logs & commands.
+          bi = root + "/iokit/bsddev/IOKitBSDInit.cpp"
+          bs = open(bi).read()
+          old_bi = "#if defined(MAPPLE_UFS_ROOT)\n"
+          new_bi = (
+              "#if defined(ARM64_BOARD_CONFIG_MT6833)\n"
+              "\t{\n"
+              "\t\textern void usblink_probe(void);\n"
+              "\t\tstatic bool camellia_usblink_done;\n"
+              "\t\tif (!camellia_usblink_done) {\n"
+              "\t\t\tcamellia_usblink_done = true;\n"
+              "\t\t\tusblink_probe();\n"
+              "\t\t}\n"
+              "\t\tuint32_t park = 0;\n"
+              "\t\tPE_parse_boot_argn(\"mp_usblink_park\", &park, sizeof(park));\n"
+              "\t\tif (park) {\n"
+              "\t\t\tprintf(\"USB: parked in IOFindBSDRoot (RAM-only USB link active)\\n\");\n"
+              "\t\t\tfor (;;) {\n"
+              "\t\t\t\tIOSleep(1000);\n"
+              "\t\t\t}\n"
+              "\t\t}\n"
+              "\t}\n"
+              "#endif\n\n"
+              "#if defined(MAPPLE_UFS_ROOT)\n"
+          )
+          assert old_bi in bs, "IOKitBSDInit.cpp MAPPLE_UFS_ROOT anchor not found!"
+          bs = bs.replace(old_bi, new_bi, 1)
+          open(bi, "w").write(bs)
+          print("Patched IOKitBSDInit.cpp with MT6833 usblink_probe() + mp_usblink_park!")
           PY
           cat xnu_kernel_mediatek_mt6833/makedefs/MakeInc.boards >> "$D/xnu/makedefs/MakeInc.boards"
           sed -i '' 's/^my \$BUILDER=`whoami`;/my $BUILDER="openmapple";/' "$D/xnu/config/newvers.pl"
@@ -183,7 +240,7 @@ jobs:
             "$RUNNER_TEMP/out/kernel.development.mt6833" \
             "$RUNNER_TEMP/out/camellia.adt" \
             "$RUNNER_TEMP/out/xnu-camellia.bin" \
-            --cmdline "cpus=1 mp_conlog=1 mp_fb_noconsole=0 mp_ufsrw=0 mp_rootrw=0 mp_cpufreq=0 mp_gpu=0 mp_therm=0 mp_wifi=0 mp_bt_steps=0 mp_audio_steps=0 mp_touch=0 mp_keys=0"
+            --cmdline "serial=3 debug=0x14e keepsyms=1 -v cpus=1 mp_conlog=1 mp_fb_noconsole=0 mp_ufsrw=0 mp_rootrw=0 mp_cpufreq=0 mp_gpu=0 mp_therm=0 mp_wifi=0 mp_bt_steps=0 mp_audio_steps=0 mp_touch=0 mp_keys=0 mp_usblink=3 mp_usblink_std=0 mp_usblink_park=1"
           ls -lh "$RUNNER_TEMP/out/"
 
       - name: Upload XNU build log on failure

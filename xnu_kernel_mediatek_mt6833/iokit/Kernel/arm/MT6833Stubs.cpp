@@ -5,6 +5,7 @@
  * our linear uncompressed framebuffer (0x9C000000, stride 4352).
  * All stubs are marked weak so real MT6833 drivers replace them seamlessly.
  */
+#include <stddef.h>
 #include <stdint.h>
 
 #define WEAK __attribute__((weak))
@@ -57,6 +58,21 @@ mtk_scp_sensor_set(uint8_t type, uint32_t period_us, uint32_t latency_us)
 	(void)type;
 	(void)period_us;
 	(void)latency_us;
+}
+
+WEAK void
+mapple_touch_link(char *out, size_t len)
+{
+	const char *msg = "not in this kernel\n";
+	size_t i = 0;
+	if (!out || len == 0) {
+		return;
+	}
+	while (msg[i] && i + 1 < len) {
+		out[i] = msg[i];
+		i++;
+	}
+	out[i] = '\0';
 }
 
 } /* extern "C" */
