@@ -95,7 +95,8 @@ jobs:
           # camellia's verified linear uncompressed 1088x2400 BGRX framebuffer (0x9C000000).
           D="$D" python3 - <<'PY'
           import os
-          p = os.environ["D"] + "/xnu/osfmk/arm64/early_console.h"
+          root = os.environ["D"] + "/xnu"
+          p = root + "/osfmk/arm64/early_console.h"
           s = open(p).read()
           anchor = "#define EARLY_CONSOLE_STAGE0      (0x771b0000 + 2300 * 4320)\n#endif"
           add = (
@@ -112,6 +113,40 @@ jobs:
           assert anchor in s, "early_console.h anchor not found!"
           open(p, "w").write(s.replace(anchor, add, 1))
           print("Patched early_console.h with CAMELLIA_EARLY_CONSOLE @ 0x9c000000 (stride 4352)!")
+
+          # Ensure TLB is invalidated after TTBR1 switch before writing EARLY_CONSOLE_FB_VA
+          # (prevents silent fault between EARLY 8 and EARLY 9 on MT6833 A55/A76!),
+          # and label console output MT6833.
+          ec = root + "/osfmk/arm64/early_console.c"
+          es = open(ec).read()
+          es = es.replace('"MT6781 EARLY "', '"MT6833 EARLY "')
+          old_rel = (
+              "\tearly_fb = (volatile uint32_t *)(uintptr_t)base;\n"
+              "\t__asm__ volatile(\"dsb sy\" ::: \"memory\");\n"
+              "\tearly_console_mark(9, \"kernel framebuffer VA live\");"
+          )
+          new_rel = (
+              "\t__asm__ volatile(\"dsb sy; tlbi vmalle1is; dsb sy; isb\" ::: \"memory\");\n"
+              "\tearly_fb = (volatile uint32_t *)(uintptr_t)base;\n"
+              "\t__asm__ volatile(\"dsb sy; isb\" ::: \"memory\");\n"
+              "\tearly_console_mark(9, \"kernel framebuffer VA live\");"
+          )
+          assert old_rel in es, "early_console_relocate anchor not found!"
+          open(ec, "w").write(es.replace(old_rel, new_rel, 1))
+          print("Patched early_console.c with TLBI before EARLY 9 + MT6833 label!")
+
+          avm = root + "/osfmk/arm64/arm_vm_init.c"
+          vs = open(avm).read()
+          old_map = "\t__asm__ volatile(\"dsb ishst\" ::: \"memory\");\n}\n#endif"
+          new_map = "\t__asm__ volatile(\"dsb ishst; tlbi vmalle1is; dsb ish; isb\" ::: \"memory\");\n}\n#endif"
+          assert old_map in vs, "early_console_map_final anchor not found!"
+          vs = vs.replace(old_map, new_map, 1)
+          old_ttb = "\tset_mmu_ttb_alternate(cpu_ttep & TTBR_BADDR_MASK);"
+          new_ttb = "\tset_mmu_ttb_alternate(cpu_ttep & TTBR_BADDR_MASK);\n\t__asm__ volatile(\"tlbi vmalle1is; dsb sy; isb\" ::: \"memory\");"
+          assert old_ttb in vs, "set_mmu_ttb_alternate anchor not found!"
+          vs = vs.replace(old_ttb, new_ttb, 1)
+          open(avm, "w").write(vs)
+          print("Patched arm_vm_init.c with TLBI after early_console_map_final + set_mmu_ttb_alternate!")
           PY
           cat xnu_kernel_mediatek_mt6833/makedefs/MakeInc.boards >> "$D/xnu/makedefs/MakeInc.boards"
           sed -i '' 's/^my \$BUILDER=`whoami`;/my $BUILDER="openmapple";/' "$D/xnu/config/newvers.pl"

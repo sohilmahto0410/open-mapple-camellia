@@ -356,6 +356,42 @@ void shim_main(void)
 	fb_bar(100, 80, 0xFF00AAFFU); /* cyan bar = segments copied */
 	rlog_msg("XNU segments copied cleanly!");
 
+	/* Verify ALL 10 XNU segments against their build-time FNV-64 hashes!
+	 * Draws 10 squares at y=300: GREEN = bit-exact, RED = corrupted! */
+	{
+		static const uint64_t want_fnv[10] = {
+			0x7718927bca15fe09ULL, 0xde19419651a0bb47ULL,
+			0xf5cf617d17c27153ULL, 0x704b9370a983ee06ULL,
+			0x056298d79cd9bd05ULL, 0x476b2b30094631abULL,
+			0x74e44b58b0f9ab72ULL, 0x9eef0ab18f01daf8ULL,
+			0xccb64b05cf60b2b0ULL, 0xf077e0e8ca25ee6dULL,
+		};
+		int any_bad = 0;
+		for (uint32_t i = 0; i < p->nsegs && i < 10; i++) {
+			uintptr_t dst = segs[i].vmaddr + pa_of_va_base;
+			const volatile uint64_t *sp = (const volatile uint64_t *)dst;
+			uint64_t h = 0xcbf29ce484222325ULL;
+			for (uint32_t wi = 0; wi < (segs[i].file_size / 8U); wi++)
+				h = (h ^ sp[wi]) * 0x100000001b3ULL;
+			int ok = (h == want_fnv[i]);
+			if (!ok) {
+				any_bad = 1;
+				rlog_kv("BAD_SEG", i);
+				rlog_kv("GOT_FNV", h);
+			}
+			volatile uint32_t *fb = (volatile uint32_t *)FB_BASE;
+			uint32_t col = ok ? 0xFF00FF66U : 0xFFFF0000U;
+			for (uint32_t y = 1000; y < 1080; y++) {
+				for (uint32_t x = 20 + i * 100; x < 100 + i * 100; x++)
+					fb[y * (FB_STRIDE / 4) + x] = col;
+			}
+		}
+		dsb();
+		if (any_bad) {
+			for (;;) __asm__ volatile("wfe");
+		}
+	}
+
 	uintptr_t adt_pa = p->kernel_end + pa_of_va_base;
 	uintptr_t ba_pa  = (adt_pa + p->adt_size + PAGE_16K - 1) & ~(PAGE_16K - 1);
 	uintptr_t top    = ba_pa + PAGE_16K;
