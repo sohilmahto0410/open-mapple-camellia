@@ -204,6 +204,17 @@ jobs:
           bs = bs.replace(old_bi, new_bi, 1)
           open(bi, "w").write(bs)
           print("Patched IOKitBSDInit.cpp with MT6833 usblink_probe() + mp_usblink_park!")
+
+          # Feed all console output into MT6833's 128 KiB RAM ring buffer so
+          # usb_link.c streams the complete boot log from byte 0 over USB.
+          sc = root + "/osfmk/console/serial_console.c"
+          scs = open(sc).read()
+          old_sc = "#if defined(MAPPLE_UFS_ROOT)\n"
+          new_sc = "#if defined(MAPPLE_UFS_ROOT) || defined(ARM64_BOARD_CONFIG_MT6833)\n"
+          assert scs.count(old_sc) == 3, f"serial_console.c anchor count={scs.count(old_sc)}"
+          scs = scs.replace(old_sc, new_sc)
+          open(sc, "w").write(scs)
+          print("Patched serial_console.c to feed mapple_log_append() on MT6833!")
           PY
           cat xnu_kernel_mediatek_mt6833/makedefs/MakeInc.boards >> "$D/xnu/makedefs/MakeInc.boards"
           sed -i '' 's/^my \$BUILDER=`whoami`;/my $BUILDER="openmapple";/' "$D/xnu/config/newvers.pl"
