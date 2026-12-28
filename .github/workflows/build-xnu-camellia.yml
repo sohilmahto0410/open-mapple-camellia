@@ -570,7 +570,10 @@ jobs:
                   "\t*vgEn = *vg = *vsEn = *vs = 0;\n"
                   "#if defined(ARM64_BOARD_CONFIG_MT6833)\n"
                   "\tuint16_t a = 0, b = 0, c = 0, d = 0;\n"
-                  "\tmt6359_read_pmic(MT6359_VPROC1_DA_EN, &a);\n"
+                  "\t/* Wait up to 5 s for MT6359Keys::start() to publish SWINF_2 reader. */\n"
+                  "\tfor (int w = 0; w < 250 && mt6359_read_pmic(MT6359_VPROC1_DA_EN, &a) != 0; w++) {\n"
+                  "\t\tIOSleep(20);\n"
+                  "\t}\n"
                   "\tmt6359_read_pmic(MT6359_VPROC1_DA_VOSEL, &b);\n"
                   "\tmt6359_read_pmic(MT6359_VSRAM_MD_MON, &c);\n"
                   "\tmt6359_read_pmic(MT6359_VSRAM_MD_VOSEL1, &d);\n"
@@ -662,6 +665,19 @@ jobs:
                   "\t\tfDvfsFast = fDvfsFastMax;\n"
                   "\t}\n"
                   "#endif\n",
+              ),
+              (
+                  "\tif (!mfgOn(out, end)) {\n"
+                  "\t\tsay(out, end, \"MFG power-up failed: powering off again\\n\");\n",
+                  "#if defined(ARM64_BOARD_CONFIG_MT6833)\n"
+                  "\tuint16_t _mt_chk = 0;\n"
+                  "\tfor (int _w = 0; _w < 250 && mt6359_read_pmic(MT6359_VPROC1_DA_EN, &_mt_chk) != 0; _w++) {\n"
+                  "\t\tIOSleep(20);\n"
+                  "\t}\n"
+                  "\tmfgDump(out, end);\n"
+                  "#endif\n"
+                  "\tif (!mfgOn(out, end)) {\n"
+                  "\t\tsay(out, end, \"MFG power-up failed: powering off again\\n\");\n",
               ),
           ]
           for old_g, new_g in gpu_reps:
