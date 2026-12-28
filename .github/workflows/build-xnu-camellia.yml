@@ -341,11 +341,13 @@ jobs:
           if idx != -1:
               brace_end = kcs.find("},", idx)
               assert brace_end != -1
+              # KernelConfigTables.cpp stores the plist inside a C string literal;
+              # never inject raw newlines — keep the inserted entry single-line!
               entry = (
-                  "\n   {\n"
-                  "     'IOClass'         = NVTTS;\n"
-                  "     'IOProviderClass' = IOPlatformDevice;\n"
-                  "     'IONameMatch'     = 'novatek,NVT-ts-spi';\n"
+                  "   {"
+                  "     'IOClass'         = NVTTS;"
+                  "     'IOProviderClass' = IOPlatformDevice;"
+                  "     'IONameMatch'     = 'novatek,NVT-ts-spi';"
                   "   },"
               )
               kcs = kcs[:brace_end + 2] + entry + kcs[brace_end + 2:]
