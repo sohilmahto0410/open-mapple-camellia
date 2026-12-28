@@ -406,11 +406,11 @@ void shim_main(void)
 	 * Draws 10 squares at y=300: GREEN = bit-exact, RED = corrupted! */
 	{
 		static const uint64_t want_fnv[10] = {
-			0x3511aea95df966f7ULL, 0x55fafdcfa014e448ULL,
-			0xdad7f1fa7006bbeaULL, 0x61b85c35b15feab8ULL,
-			0xb41f9026b9627b1dULL, 0x5e8acf36bf903babULL,
-			0x65384633f43ece25ULL, 0xa0398562434087a8ULL,
-			0xccb64b05cf60b2b0ULL, 0x9c5438e29aa6348bULL,
+			0xfd89c784e4d55d29ULL, 0xf37e19dd9271b914ULL,
+			0xc1da50f7948772d3ULL, 0xc4a6519517b90209ULL,
+			0xf785175992d40fb9ULL, 0xbb620292f77483a3ULL,
+			0x4e1e70768639bd0fULL, 0x27e3c363c11618b2ULL,
+			0xccb64b05cf60b2b0ULL, 0xe300b3336a8a5a6fULL,
 		};
 		int any_bad = 0;
 		for (uint32_t i = 0; i < p->nsegs && i < 10; i++) {

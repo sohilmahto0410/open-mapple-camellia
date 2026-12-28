@@ -269,10 +269,9 @@ NVTTS::timerFired(OSObject *owner, IOTimerEventSource *)
 		return;
 	}
 	if (self->fMode == 2) {
-		if (!self->gpioGet(self->fINT)) {
+		/* INT is an edge-falling pulse (returns high between packets while a finger stays down). */
+		if (!self->gpioGet(self->fINT) || self->fDownMap != 0) {
 			self->readReport();
-		} else if (self->fDownMap) {
-			self->liftAll(" (int high)");
 		}
 		self->fTimer->setTimeoutMS(NVT_POLL_MS);
 	} else if (self->fDownMap) {
