@@ -164,4 +164,41 @@ mapple_log_position(void)
 	return __atomic_load_n(&g_mt6833_log_total, __ATOMIC_RELAXED);
 }
 
+WEAK void
+mt6781_cpufreq_boost_stats(int *on, uint64_t *starts, uint64_t *ms, uint64_t *signals)
+{
+	if (on) *on = 0;
+	if (starts) *starts = 0;
+	if (ms) *ms = 0;
+	if (signals) *signals = 0;
+}
+
+WEAK unsigned
+mt6781_fmeter_mhz(int ckgen, unsigned id)
+{
+	(void)ckgen; (void)id;
+	return 0;
+}
+
+WEAK void
+mt6781_cpufreq_gpu_signal(int src)
+{
+	(void)src;
+}
+
+WEAK void
+mtk_gpu_probe_link(const char *args, char *out, size_t len)
+{
+	(void)args;
+	mt6833_reply_absent(out, len);
+}
+
+WEAK int
+mt6359_read_pmic(uint16_t addr, uint16_t *out)
+{
+	(void)addr;
+	if (out) *out = 0;
+	return -1;
+}
+
 } /* extern "C" */

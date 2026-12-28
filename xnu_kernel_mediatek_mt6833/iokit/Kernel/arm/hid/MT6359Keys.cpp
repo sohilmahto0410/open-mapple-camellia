@@ -27,6 +27,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <pexpert/pexpert.h>
 
@@ -56,6 +57,8 @@ public:
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void free(void) APPLE_KEXT_OVERRIDE;
 	virtual IOWorkLoop *getWorkLoop(void) const APPLE_KEXT_OVERRIDE;
+	bool readPMIC(uint16_t addr, uint16_t *out);
+	static MT6359Keys  *gInstance;
 
 protected:
 	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Consumer; }
@@ -69,7 +72,7 @@ private:
 	inline void wr32(uint32_t off, uint32_t v) { *(volatile uint32_t *)(fRegs + off) = v; }
 	inline uint32_t getFsm(void) { return (rd32(fOffSta) >> 1) & 0x7u; }
 	bool waitFsm(uint32_t want);
-	bool readPMIC(uint16_t addr, uint16_t *out);
+	bool readPMICUnlocked(uint16_t addr, uint16_t *out);
 	bool probeLayout(uint32_t cmd, uint32_t rdata, uint32_t vldclr, uint32_t sta,
 	    uint16_t *hwOut, uint16_t *swOut, uint16_t *topOut);
 	void emitKey(UInt32 usage, bool down, const char *name);
@@ -77,10 +80,13 @@ private:
 	IOWorkLoop         *fWorkLoop;
 	IOTimerEventSource *fTimer;
 	IOMemoryMap        *fMap;
+	IOLock             *fLock;
 	vm_offset_t         fRegs;
 	uint32_t            fOffCmd, fOffRData, fOffVldClr, fOffSta;
 	uint16_t            fLastTop;
 };
+
+MT6359Keys *MT6359Keys::gInstance = NULL;
 
 OSDefineMetaClassAndStructors(MT6359Keys, IOHIDEventService);
 
@@ -103,7 +109,7 @@ MT6359Keys::waitFsm(uint32_t want)
 }
 
 bool
-MT6359Keys::readPMIC(uint16_t addr, uint16_t *out)
+MT6359Keys::readPMICUnlocked(uint16_t addr, uint16_t *out)
 {
 	if (out == NULL || (addr & 1u) != 0) {
 		return false;
@@ -122,6 +128,27 @@ MT6359Keys::readPMIC(uint16_t addr, uint16_t *out)
 	wr32(fOffVldClr, 1u);
 	*out = (uint16_t)(val & 0xFFFFu);
 	return true;
+}
+
+bool
+MT6359Keys::readPMIC(uint16_t addr, uint16_t *out)
+{
+	if (fLock == NULL) {
+		return readPMICUnlocked(addr, out);
+	}
+	IOLockLock(fLock);
+	bool ok = readPMICUnlocked(addr, out);
+	IOLockUnlock(fLock);
+	return ok;
+}
+
+extern "C" int
+mt6359_read_pmic(uint16_t addr, uint16_t *out)
+{
+	if (MT6359Keys::gInstance == NULL) {
+		return -1;
+	}
+	return MT6359Keys::gInstance->readPMIC(addr, out) ? 0 : -1;
 }
 
 bool
@@ -170,7 +197,8 @@ MT6359Keys::start(IOService *provider)
 		return false;
 	}
 	fWorkLoop = IOWorkLoop::workLoop();
-	if (fWorkLoop == NULL || !IOHIDEventService::start(provider)) {
+	fLock = IOLockAlloc();
+	if (fWorkLoop == NULL || fLock == NULL || !IOHIDEventService::start(provider)) {
 		return false;
 	}
 	fMap = provider->mapDeviceMemoryWithIndex(0);
@@ -181,9 +209,10 @@ MT6359Keys::start(IOService *provider)
 	fRegs = (vm_offset_t)fMap->getVirtualAddress();
 
 	uint16_t hw = 0, sw = 0, top = 0;
-	bool ok = probeLayout(0xC80u, 0xC94u, 0xCA4u, 0xCA8u, &hw, &sw, &top);
+	/* Live M2103K19C (MT6833) silicon answers on 0x880 (hwcid=0x5930). */
+	bool ok = probeLayout(0x880u, 0x894u, 0x8A4u, 0x8A8u, &hw, &sw, &top);
 	if (!ok) {
-		ok = probeLayout(0x880u, 0x894u, 0x8A4u, 0x8A8u, &hw, &sw, &top);
+		ok = probeLayout(0xC80u, 0xC94u, 0xCA4u, 0xCA8u, &hw, &sw, &top);
 	}
 	if (!ok) {
 		IOLog("PMIC: MT6359P not detected via SWINF_2 (safe exit)\n");
@@ -191,6 +220,7 @@ MT6359Keys::start(IOService *provider)
 	}
 
 	fLastTop = top;
+	gInstance = this;
 	IOLog("PMIC: MT6359P live (cmd=0x%x hw=0x%04x sw=0x%04x top=0x%04x), polling %u ms\n",
 	    fOffCmd, hw, sw, top, MT6359_POLL_MS);
 
@@ -215,6 +245,13 @@ MT6359Keys::free(void)
 	}
 	OSSafeReleaseNULL(fTimer);
 	OSSafeReleaseNULL(fMap);
+	if (gInstance == this) {
+		gInstance = NULL;
+	}
+	if (fLock != NULL) {
+		IOLockFree(fLock);
+		fLock = NULL;
+	}
 	IOHIDEventService::free();
 	OSSafeReleaseNULL(fWorkLoop);
 }

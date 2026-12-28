@@ -43,7 +43,7 @@
 
 #define NVT_MAX_FINGERS     10
 #define NVT_POINT_BYTES     65
-#define NVT_STALE_MS        150
+#define NVT_STALE_MS        500
 #define NVT_POLL_MS         10
 #define NVT_DEFAULT_BUF     0x21C00u
 
@@ -315,7 +315,7 @@ NVTTS::readReport(void)
 
 	uint32_t seen = 0;
 	for (uint32_t i = 0; i < NVT_MAX_FINGERS; i++) {
-		uint32_t off = 1u + i * 6u;
+		uint32_t off = i * 6u; /* nvtRead already skipped cmd+dummy bytes */
 		uint8_t b0 = buf[off];
 		if (b0 == 0xFF) {
 			continue;

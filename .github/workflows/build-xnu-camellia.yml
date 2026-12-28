@@ -411,6 +411,264 @@ jobs:
           scs = scs.replace(old_sc, new_sc)
           open(sc, "w").write(scs)
           print("Patched serial_console.c to feed mapple_log_append() on MT6833!")
+
+          # Enable Mali-G57 MC2 (MappleGPU.cpp + MappleGPUUserClient.cpp) on MT6833
+          # with live-verified offsets (MT6833 /proc/clkdbg + lk_a.bin + live.dtb)
+          # and STRICTLY read-only PMIC handling (MT6359P via mt6359_read_pmic(),
+          # fLkRails forced true, ZERO PMIC writes ever).
+          gpu_uc = root + "/iokit/Kernel/arm/MappleGPUUserClient.cpp"
+          gus = open(gpu_uc).read()
+          assert gus.count("#if defined(MT6781)\n") == 1
+          gus = gus.replace("#if defined(MT6781)\n", "#if defined(MT6781) || defined(ARM64_BOARD_CONFIG_MT6833)\n", 1)
+          open(gpu_uc, "w").write(gus)
+
+          gp = root + "/iokit/Kernel/arm/MappleGPU.cpp"
+          gs = open(gp).read()
+          gpu_reps = [
+              (
+                  "#if defined(MT6781)\n",
+                  "#if defined(MT6781) || defined(ARM64_BOARD_CONFIG_MT6833)\n",
+              ),
+              (
+                  "#include \"MT6358PMIC.h\"\n",
+                  "#include \"MT6358PMIC.h\"\n"
+                  "#if defined(ARM64_BOARD_CONFIG_MT6833)\n"
+                  "extern \"C\" int mt6359_read_pmic(uint16_t addr, uint16_t *out);\n"
+                  "#define MT6359_VPROC1_DA_VOSEL   0x1726u\n"
+                  "#define MT6359_VPROC1_DA_EN      0x1728u\n"
+                  "#define MT6359_VSRAM_MD_MON      0x1f32u\n"
+                  "#define MT6359_VSRAM_MD_VOSEL1   0x1f36u\n"
+                  "#define MT6359_VGPU11_DA_VOSEL   0x15a6u\n"
+                  "#define MT6359_VGPU11_DA_EN      0x15a8u\n"
+                  "#define MT6359_VSRAM_OTH_MON     0x1f0cu\n"
+                  "#define MT6359_VSRAM_OTH_VOSEL1  0x1f10u\n"
+                  "#endif\n",
+              ),
+              (
+                  "#define CK_CFG_0                0x040\n"
+                  "#define CK_CFG_0_SET            0x044\n"
+                  "#define CK_CFG_0_CLR            0x048\n",
+                  "#if defined(ARM64_BOARD_CONFIG_MT6833)\n"
+                  "/* Live /proc/clkdbg: CLK_CFG_4 [0x10000050] = 0x81870000 (mfg_ref/pll [23:16]). */\n"
+                  "#define CK_CFG_0                0x050\n"
+                  "#define CK_CFG_0_SET            0x054\n"
+                  "#define CK_CFG_0_CLR            0x058\n"
+                  "#else\n"
+                  "#define CK_CFG_0                0x040\n"
+                  "#define CK_CFG_0_SET            0x044\n"
+                  "#define CK_CFG_0_CLR            0x048\n"
+                  "#endif\n",
+              ),
+              (
+                  "#define PLL_MFG_CON0            0x250   /* bit 0 EN */\n"
+                  "#define PLL_MFG_CON1            0x254\n"
+                  "#define PLL_MFG_PWR_CON0        0x25c   /* bit 0 PWR_ON, bit 1 ISO */\n",
+                  "#if defined(ARM64_BOARD_CONFIG_MT6833)\n"
+                  "/* Live /proc/clkdbg: MFGPLL CON0=0x268, CON1=0x26c (0x820f0000=390MHz), CON3=0x274. */\n"
+                  "#define PLL_MFG_CON0            0x268   /* bit 0 EN */\n"
+                  "#define PLL_MFG_CON1            0x26c\n"
+                  "#define PLL_MFG_PWR_CON0        0x274   /* bit 0 PWR_ON, bit 1 ISO */\n"
+                  "#else\n"
+                  "#define PLL_MFG_CON0            0x250   /* bit 0 EN */\n"
+                  "#define PLL_MFG_CON1            0x254\n"
+                  "#define PLL_MFG_PWR_CON0        0x25c   /* bit 0 PWR_ON, bit 1 ISO */\n"
+                  "#endif\n",
+              ),
+              (
+                  "\tfLkRails = flag != 0;\n",
+                  "#if defined(ARM64_BOARD_CONFIG_MT6833)\n"
+                  "\tfLkRails = true; /* MT6833: strictly read-only PMIC (MT6359P) */\n"
+                  "\tfDvfs = false;\n"
+                  "#else\n"
+                  "\tfLkRails = flag != 0;\n"
+                  "#endif\n",
+              ),
+              (
+                  "\tfPwrap = MTKPwrap::wait();\n"
+                  "\tif (fPwrap == NULL) {\n"
+                  "\t\tIOLog(\"GPU: no PMIC wrapper\\n\");\n"
+                  "\t\treturn false;\n"
+                  "\t}\n",
+                  "#if defined(ARM64_BOARD_CONFIG_MT6833)\n"
+                  "\tfPwrap = NULL; /* read-only MT6359P via mt6359_read_pmic() */\n"
+                  "#else\n"
+                  "\tfPwrap = MTKPwrap::wait();\n"
+                  "\tif (fPwrap == NULL) {\n"
+                  "\t\tIOLog(\"GPU: no PMIC wrapper\\n\");\n"
+                  "\t\treturn false;\n"
+                  "\t}\n"
+                  "#endif\n",
+              ),
+              (
+                  "bool\n"
+                  "MappleGPUAccelerator::regulatorSet(uint32_t enAddr, uint32_t voselAddr, uint32_t sel)\n"
+                  "{\n"
+                  "\tif (fPwrap->writeRegulator(voselAddr, 0x7f, sel) != kIOReturnSuccess) {\n"
+                  "\t\treturn false;\n"
+                  "\t}\n"
+                  "\treturn fPwrap->writeRegulator(enAddr, 0x1, 1) == kIOReturnSuccess;\n"
+                  "}\n",
+                  "bool\n"
+                  "MappleGPUAccelerator::regulatorSet(uint32_t enAddr, uint32_t voselAddr, uint32_t sel)\n"
+                  "{\n"
+                  "#if defined(ARM64_BOARD_CONFIG_MT6833)\n"
+                  "\t(void)enAddr; (void)voselAddr; (void)sel;\n"
+                  "\treturn false; /* strictly read-only PMIC on MT6833 */\n"
+                  "#else\n"
+                  "\tif (fPwrap->writeRegulator(voselAddr, 0x7f, sel) != kIOReturnSuccess) {\n"
+                  "\t\treturn false;\n"
+                  "\t}\n"
+                  "\treturn fPwrap->writeRegulator(enAddr, 0x1, 1) == kIOReturnSuccess;\n"
+                  "#endif\n"
+                  "}\n",
+              ),
+              (
+                  "void\n"
+                  "MappleGPUAccelerator::mfgClock(uint32_t opp, char **out, char *end)\n"
+                  "{\n"
+                  "\tuint32_t cfg = rd32(fTopck, CK_CFG_0);\n",
+                  "void\n"
+                  "MappleGPUAccelerator::mfgClock(uint32_t opp, char **out, char *end)\n"
+                  "{\n"
+                  "\tuint32_t cfg = rd32(fTopck, CK_CFG_0);\n"
+                  "#if defined(ARM64_BOARD_CONFIG_MT6833)\n"
+                  "\t/* Power MFGPLL @ 0x268/0x26c/0x274 and ungate CLK_CFG_4 PDN (bit 23). */\n"
+                  "\tif (!(rd32(fApmixed, PLL_MFG_PWR_CON0) & 1u)) {\n"
+                  "\t\tset32(fApmixed, PLL_MFG_PWR_CON0, 1u << 0);\n"
+                  "\t\tIODelay(2);\n"
+                  "\t}\n"
+                  "\tclr32(fApmixed, PLL_MFG_PWR_CON0, 1u << 1);\n"
+                  "\tIODelay(2);\n"
+                  "\twr32(fApmixed, PLL_MFG_CON1, mfgpllCon1(390000)); /* live idle OPP 390 MHz */\n"
+                  "\tset32(fApmixed, PLL_MFG_CON0, 1u << 0);\n"
+                  "\tIODelay(30);\n"
+                  "\tif (cfg & CK_MFG_PDN) {\n"
+                  "\t\twr32(fTopck, CK_CFG_0_CLR, CK_MFG_PDN);\n"
+                  "\t}\n"
+                  "\tIODelay(20);\n"
+                  "\toppAccount();\n"
+                  "\tfClockOpp = opp;\n"
+                  "\tgMappleGPUMHz = 390;\n"
+                  "\tsay(out, end, \"mt6833 clock: mfgpll con0 0x%08x con1 0x%08x pwr 0x%08x, clk_cfg_4 0x%08x (was 0x%08x)\\n\",\n"
+                  "\t    rd32(fApmixed, PLL_MFG_CON0), rd32(fApmixed, PLL_MFG_CON1),\n"
+                  "\t    rd32(fApmixed, PLL_MFG_PWR_CON0), rd32(fTopck, CK_CFG_0), cfg);\n"
+                  "\treturn;\n"
+                  "#endif\n",
+              ),
+              (
+                  "void\n"
+                  "MappleGPUAccelerator::railsRead(uint32_t *vgEn, uint32_t *vg, uint32_t *vsEn, uint32_t *vs)\n"
+                  "{\n"
+                  "\t*vgEn = *vg = *vsEn = *vs = 0;\n"
+                  "\tfPwrap->readPMIC(PMIC_VGPU_DA_EN, vgEn);\n"
+                  "\tfPwrap->readPMIC(PMIC_VGPU_DA_VOSEL, vg);\n"
+                  "\tfPwrap->readPMIC(PMIC_VSRAM_DA_EN, vsEn);\n"
+                  "\tfPwrap->readPMIC(PMIC_VSRAM_DA_VOSEL, vs);\n",
+                  "void\n"
+                  "MappleGPUAccelerator::railsRead(uint32_t *vgEn, uint32_t *vg, uint32_t *vsEn, uint32_t *vs)\n"
+                  "{\n"
+                  "\t*vgEn = *vg = *vsEn = *vs = 0;\n"
+                  "#if defined(ARM64_BOARD_CONFIG_MT6833)\n"
+                  "\tuint16_t a = 0, b = 0, c = 0, d = 0;\n"
+                  "\tmt6359_read_pmic(MT6359_VPROC1_DA_EN, &a);\n"
+                  "\tmt6359_read_pmic(MT6359_VPROC1_DA_VOSEL, &b);\n"
+                  "\tmt6359_read_pmic(MT6359_VSRAM_MD_MON, &c);\n"
+                  "\tmt6359_read_pmic(MT6359_VSRAM_MD_VOSEL1, &d);\n"
+                  "\t*vgEn = a; *vg = b; *vsEn = c; *vs = d;\n"
+                  "#else\n"
+                  "\tfPwrap->readPMIC(PMIC_VGPU_DA_EN, vgEn);\n"
+                  "\tfPwrap->readPMIC(PMIC_VGPU_DA_VOSEL, vg);\n"
+                  "\tfPwrap->readPMIC(PMIC_VSRAM_DA_EN, vsEn);\n"
+                  "\tfPwrap->readPMIC(PMIC_VSRAM_DA_VOSEL, vs);\n"
+                  "#endif\n",
+              ),
+              (
+                  "\tif (fLkRails) {                 /* never written: fine only while both are on at LK's levels */\n"
+                  "\t\treturn vgEn && vsEn && vg == LK_VGPU_SEL && vs == LK_VSRAM_SEL;\n"
+                  "\t}\n",
+                  "#if defined(ARM64_BOARD_CONFIG_MT6833)\n"
+                  "\treturn vgEn && vsEn; /* read-only check; never write PMIC rails on MT6833 */\n"
+                  "#else\n"
+                  "\tif (fLkRails) {                 /* never written: fine only while both are on at LK's levels */\n"
+                  "\t\treturn vgEn && vsEn && vg == LK_VGPU_SEL && vs == LK_VSRAM_SEL;\n"
+                  "\t}\n"
+                  "#endif\n",
+              ),
+              (
+                  "\t\tif (!fLkRails) {\n"
+                  "\t\t\tfPwrap->writeRegulator(PMIC_VGPU_EN, 0x1, 0);\n"
+                  "\t\t\tIODelay(50);\n"
+                  "\t\t\tfPwrap->writeRegulator(PMIC_VSRAM_EN, 0x1, 0);\n"
+                  "\t\t}\n",
+                  "#if !defined(ARM64_BOARD_CONFIG_MT6833)\n"
+                  "\t\tif (!fLkRails) {\n"
+                  "\t\t\tfPwrap->writeRegulator(PMIC_VGPU_EN, 0x1, 0);\n"
+                  "\t\t\tIODelay(50);\n"
+                  "\t\t\tfPwrap->writeRegulator(PMIC_VSRAM_EN, 0x1, 0);\n"
+                  "\t\t}\n"
+                  "#endif\n",
+              ),
+              (
+                  "void\n"
+                  "MappleGPUAccelerator::mfgDump(char **out, char *end)\n"
+                  "{\n"
+                  "\tuint32_t v[8] = { 0 };\n"
+                  "\tfPwrap->readPMIC(PMIC_VGPU_EN, &v[0]);\n"
+                  "\tfPwrap->readPMIC(PMIC_VGPU_VOSEL, &v[1]);\n"
+                  "\tfPwrap->readPMIC(PMIC_VGPU_DA_EN, &v[2]);\n"
+                  "\tfPwrap->readPMIC(PMIC_VGPU_DA_VOSEL, &v[3]);\n"
+                  "\tfPwrap->readPMIC(PMIC_VSRAM_EN, &v[4]);\n"
+                  "\tfPwrap->readPMIC(PMIC_VSRAM_VOSEL, &v[5]);\n"
+                  "\tfPwrap->readPMIC(PMIC_VSRAM_DA_EN, &v[6]);\n"
+                  "\tfPwrap->readPMIC(PMIC_VSRAM_DA_VOSEL, &v[7]);\n",
+                  "void\n"
+                  "MappleGPUAccelerator::mfgDump(char **out, char *end)\n"
+                  "{\n"
+                  "\tuint32_t v[8] = { 0 };\n"
+                  "#if defined(ARM64_BOARD_CONFIG_MT6833)\n"
+                  "\tuint16_t p1e = 0, p1v = 0, sme = 0, smv = 0, g1e = 0, g1v = 0, soe = 0, sov = 0;\n"
+                  "\tmt6359_read_pmic(MT6359_VPROC1_DA_EN, &p1e); mt6359_read_pmic(MT6359_VPROC1_DA_VOSEL, &p1v);\n"
+                  "\tmt6359_read_pmic(MT6359_VSRAM_MD_MON, &sme); mt6359_read_pmic(MT6359_VSRAM_MD_VOSEL1, &smv);\n"
+                  "\tmt6359_read_pmic(MT6359_VGPU11_DA_EN, &g1e); mt6359_read_pmic(MT6359_VGPU11_DA_VOSEL, &g1v);\n"
+                  "\tmt6359_read_pmic(MT6359_VSRAM_OTH_MON, &soe); mt6359_read_pmic(MT6359_VSRAM_OTH_VOSEL1, &sov);\n"
+                  "\tv[2] = p1e; v[3] = p1v; v[6] = sme; v[7] = smv;\n"
+                  "\tsay(out, end, \"mt6359: vproc1 da=%04x/%04x vsram_md=%04x/%04x vgpu11=%04x/%04x vsram_oth=%04x/%04x\\n\",\n"
+                  "\t    p1e, p1v, sme, smv, g1e, g1v, soe, sov);\n"
+                  "#else\n"
+                  "\tfPwrap->readPMIC(PMIC_VGPU_EN, &v[0]);\n"
+                  "\tfPwrap->readPMIC(PMIC_VGPU_VOSEL, &v[1]);\n"
+                  "\tfPwrap->readPMIC(PMIC_VGPU_DA_EN, &v[2]);\n"
+                  "\tfPwrap->readPMIC(PMIC_VGPU_DA_VOSEL, &v[3]);\n"
+                  "\tfPwrap->readPMIC(PMIC_VSRAM_EN, &v[4]);\n"
+                  "\tfPwrap->readPMIC(PMIC_VSRAM_VOSEL, &v[5]);\n"
+                  "\tfPwrap->readPMIC(PMIC_VSRAM_DA_EN, &v[6]);\n"
+                  "\tfPwrap->readPMIC(PMIC_VSRAM_DA_VOSEL, &v[7]);\n"
+                  "#endif\n",
+              ),
+              (
+                  "\t\t\tfLkRails = false;       /* the next gpu freq writes VGPU/VSRAM_GPU to the table's values */\n",
+                  "#if !defined(ARM64_BOARD_CONFIG_MT6833)\n"
+                  "\t\t\tfLkRails = false;       /* the next gpu freq writes VGPU/VSRAM_GPU to the table's values */\n"
+                  "#endif\n",
+              ),
+              (
+                  "\tif (fLkRails) {                 /* as \"gpu rails own\": the table's rails from this change on, the GPU powered */\n"
+                  "\t\tfLkRails = false;\n"
+                  "\t\tfDvfsFast = fDvfsFastMax;\n"
+                  "\t}\n",
+                  "#if !defined(ARM64_BOARD_CONFIG_MT6833)\n"
+                  "\tif (fLkRails) {                 /* as \"gpu rails own\": the table's rails from this change on, the GPU powered */\n"
+                  "\t\tfLkRails = false;\n"
+                  "\t\tfDvfsFast = fDvfsFastMax;\n"
+                  "\t}\n"
+                  "#endif\n",
+              ),
+          ]
+          for old_g, new_g in gpu_reps:
+              assert gs.count(old_g) == 1, f"MappleGPU.cpp anchor count={gs.count(old_g)} for {old_g[:60]!r}"
+              gs = gs.replace(old_g, new_g, 1)
+          open(gp, "w").write(gs)
+          print("Patched MappleGPU.cpp + MappleGPUUserClient.cpp for MT6833 (strictly read-only PMIC)!")
           PY
           cat xnu_kernel_mediatek_mt6833/makedefs/MakeInc.boards >> "$D/xnu/makedefs/MakeInc.boards"
           sed -i '' 's/^my \$BUILDER=`whoami`;/my $BUILDER="openmapple";/' "$D/xnu/config/newvers.pl"
@@ -447,7 +705,7 @@ jobs:
             "$RUNNER_TEMP/out/kernel.development.mt6833" \
             "$RUNNER_TEMP/out/camellia.adt" \
             "$RUNNER_TEMP/out/xnu-camellia.bin" \
-            --cmdline "serial=3 debug=0x14e keepsyms=1 -v cpus=8 mp_conlog=1 mp_fb_noconsole=1 mp_fb_scanout=0 mp_fb_blsvc=0 mp_fb_bloff=0 mp_ufsrw=0 mp_rootrw=1 mp_cpufreq=0 mp_gpu=0 mp_therm=0 mp_wifi=0 mp_bt_steps=0 mp_audio_steps=0 mp_touch=2 mp_touch_log=1 mp_keys=1 mp_usblink=3 mp_usblink_std=0 mp_usblink_park=0 rd=usbroot0 unentitled_ios_sim_launch=1 ignition_level=1 launchd_unsecure_cache=1"
+            --cmdline "serial=3 debug=0x14e keepsyms=1 -v cpus=8 mp_conlog=1 mp_fb_noconsole=1 mp_fb_scanout=0 mp_fb_blsvc=0 mp_fb_bloff=0 mp_fb_alwayson=0 mp_ufsrw=0 mp_rootrw=1 mp_cpufreq=0 mp_gpu=0 mp_gpu_lkrails=1 mp_therm=0 mp_wifi=0 mp_bt_steps=0 mp_audio_steps=0 mp_touch=2 mp_touch_log=1 mp_keys=1 mp_dataprotect=1 mp_sbx_sentinel=1 mp_usblink=3 mp_usblink_std=0 mp_usblink_park=0 rd=usbroot0 unentitled_ios_sim_launch=1 ignition_level=1 launchd_unsecure_cache=1"
           RUNNER_TEMP="$RUNNER_TEMP" python3 - <<'PY'
           import os
           p = os.environ["RUNNER_TEMP"] + "/out/xnu-camellia.bin"

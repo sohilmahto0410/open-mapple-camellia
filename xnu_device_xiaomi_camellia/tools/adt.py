@@ -262,6 +262,18 @@ def build_adt() -> bytes:
             ("compatible", cstr("mediatek,mt6359-keys")),
             ("reg", io(0x10026000, 0x1000)),
         ]),
+        # Mali-G57 MC2 (verified live: mali@13000000, GIC_SPI 364/365/366 ->
+        # INTID 396/397/398 level high; mfgcfg/spm/topck/apmixed/infracfg_ao).
+        # Started only with mp_gpu=1|2; MT6833 keeps PMIC strictly read-only.
+        pack_node("gpu", [
+            next_ph(),
+            ("compatible", cstr("mediatek,mt6781-mali")),
+            ("reg", io(0x13000000, 0x4000) + io(0x13fbf000, 0x1000)
+                    + io(0x10006000, 0x1000) + io(0x10000000, 0x1000)
+                    + io(0x1000c000, 0x1000) + io(0x10001000, 0x1000)),
+            ("interrupt-parent", u32(gic_ph)),
+            ("interrupts", u32(32 + 364, 4) + u32(32 + 365, 4) + u32(32 + 366, 4)),
+        ]),
     ])
 
     fbcon = pack_node("mapple-fbcon", [
