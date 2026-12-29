@@ -2,10 +2,16 @@ name: Build MappleMTLDriver.bundle (iOS arm64, Mali Valhall)
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: GitHub runner label
+        required: false
+        default: macos-15
+        type: string
 
 jobs:
   build-mtl:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 45
     steps:
       - name: Check Xcode & iOS SDK
