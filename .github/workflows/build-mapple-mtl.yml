@@ -77,8 +77,97 @@ jobs:
           new_sc4 = "        if (t->mtl_format == 553 || t->mtl_format == 555) v = srgb_ext(v, false);\n"
           assert sc.count(old_sc4) == 1, "vmg_screen.c pack srgb anchor not found!"
           sc = sc.replace(old_sc4, new_sc4, 1)
+
+          # 3) Enable VMG_TSMTL_LOG=1 from vmg.env so TSMtlLog/Error/Unimplemented
+          #    messages land in VMG_STDERR instead of disappearing into os_log.
+          old_env = (
+              "        stderr = f;\n"
+              "        os_log(log, \"%{public}s: driver messages here (VMG_STDERR=%{public}s)\", getprogname(), err);\n"
+              "    }\n"
+              "}\n"
+          )
+          new_env = (
+              "        stderr = f;\n"
+              "        os_log(log, \"%{public}s: driver messages here (VMG_STDERR=%{public}s)\", getprogname(), err);\n"
+              "    }\n"
+              "    { extern int gTSMtlLogOn; const char *tl = getenv(\"VMG_TSMTL_LOG\"); if (tl && *tl && *tl != '0') gTSMtlLogOn = 1; }\n"
+              "}\n"
+          )
+          assert sc.count(old_env) == 1, "vmg_screen.c load_env_file_once end anchor not found!"
+          sc = sc.replace(old_env, new_env, 1)
           open(sc_p, "w").write(sc)
-          print("Patched VMDevice.m and vmg_screen.c cleanly!")
+
+          # 4) Trace IOSurface texture imports, command buffer submissions, and pipelines
+          #    (gated by VMCapTraceOn()).
+          dev = open(dev_p).read()
+          old_surf = (
+              "- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane {\n"
+              "    return [[VMTexture alloc] initWithDevice:self descriptor:desc iosurface:surface plane:plane];\n"
+              "}\n"
+          )
+          new_surf = (
+              "- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane {\n"
+              "    id<MTLTexture> t = [[VMTexture alloc] initWithDevice:self descriptor:desc iosurface:surface plane:plane];\n"
+              "    if (VMCapTraceOn()) {\n"
+              "        static _Atomic int nsurf;\n"
+              "        if (atomic_fetch_add(&nsurf, 1) < 48)\n"
+              "            fprintf(stderr, \"vmg: iosurfTex %lux%lu mtlFmt %lu surf %u plane %lu -> %p\\n\",\n"
+              "                    (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.pixelFormat,\n"
+              "                    surface ? IOSurfaceGetID(surface) : 0, (unsigned long)plane, (__bridge void *)t);\n"
+              "    }\n"
+              "    return t;\n"
+              "}\n"
+          )
+          assert dev.count(old_surf) == 1, "VMDevice.m iosurface anchor not found!"
+          dev = dev.replace(old_surf, new_surf, 1)
+          open(dev_p, "w").write(dev)
+
+          cmd_p = "gpu/driver/metal/VMCommands.m"
+          cmd = open(cmd_p).read()
+          old_sub = "        VMCommandBuffer *cb = buffers[i];\n        [cb beginSurfaceUse];\n"
+          new_sub = (
+              "        VMCommandBuffer *cb = buffers[i];\n"
+              "        if (VMCapTraceOn()) {\n"
+              "            static _Atomic int nsub;\n"
+              "            if (atomic_fetch_add(&nsub, 1) < 32)\n"
+              "                fprintf(stderr, \"vmg: submit cb %p label='%s' writesSurf=%d\\n\",\n"
+              "                        (__bridge void *)cb, cb.label ? cb.label.UTF8String : \"\", (int)cb.writesSurface);\n"
+              "        }\n"
+              "        [cb beginSurfaceUse];\n"
+          )
+          assert cmd.count(old_sub) == 1, "VMCommands.m submit anchor not found!"
+          cmd = cmd.replace(old_sub, new_sub, 1)
+          old_exec = "            if (!cb.vmgRefused) [cb execute];\n"
+          new_exec = (
+              "            if (!cb.vmgRefused) [cb execute];\n"
+              "            if (VMCapTraceOn()) {\n"
+              "                static _Atomic int nfl;\n"
+              "                if (atomic_fetch_add(&nfl, 1) < 32)\n"
+              "                    fprintf(stderr, \"vmg: executed cb %p refused=%d, flushing\\n\", (__bridge void *)cb, (int)cb.vmgRefused);\n"
+              "            }\n"
+          )
+          assert cmd.count(old_exec) == 1, "VMCommands.m execute anchor not found!"
+          cmd = cmd.replace(old_exec, new_exec, 1)
+          open(cmd_p, "w").write(cmd)
+
+          pipe_p = "gpu/driver/metal/VMPipeline.m"
+          pp = open(pipe_p).read()
+          old_pp = "    if (failure) TSMtlStatAlways(TSStatFallbacks, 1);\n"
+          new_pp = (
+              "    if (VMCapTraceOn()) {\n"
+              "        static _Atomic int nrps;\n"
+              "        if (atomic_fetch_add(&nrps, 1) < 32)\n"
+              "            fprintf(stderr, \"vmg: rps %p (%s) fmt0=%lu ok=%d err=%s\\n\",\n"
+              "                    (__bridge void *)self, _functionNames.UTF8String,\n"
+              "                    (unsigned long)desc.colorAttachments[0].pixelFormat, failure == nil,\n"
+              "                    failure ? failure.UTF8String : \"-\");\n"
+              "    }\n"
+              "    if (failure) TSMtlStatAlways(TSStatFallbacks, 1);\n"
+          )
+          assert pp.count(old_pp) == 1, "VMPipeline.m rps anchor not found!"
+          pp = pp.replace(old_pp, new_pp, 1)
+          open(pipe_p, "w").write(pp)
+          print("Patched VMDevice.m, vmg_screen.c, VMCommands.m, VMPipeline.m cleanly!")
           PY
 
       - name: Build Mesa (host compilers) + iOS Panfrost + MappleMTLDriver.bundle
