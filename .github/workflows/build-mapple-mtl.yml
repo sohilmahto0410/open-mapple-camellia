@@ -45,15 +45,36 @@ jobs:
           dev = dev.replace(old_d, new_d, 1)
           open(dev_p, "w").write(dev)
 
-          # 2) Defensive fallback: if a client still wraps a 4-bpp 'b3a8' (BGRA10_XR)
-          #    IOSurface as MTLPixelFormatBGRA10_XR (552) or _sRGB (553), route it
-          #    through the existing 32-bit packed XR10 copy path instead of refusing it
-          #    for stride (width*8 > bpr).
+          # 2) Support MTLPixelFormatRGB10A8_2P_XR10 (550) / _sRGB (551) used by
+          #    iOS 18.7 backboardd for bi-planar 'b3a8' swapchain surfaces (plane 0:
+          #    32-bit packed BGR10_XR, plane 1: A8), plus 552/553 fallback.
+          vf_p = "gpu/driver/vmg_formats.m"
+          vf = open(vf_p).read()
+          old_vf = "    case MTLPixelFormatBGRA10_XR: case MTLPixelFormatBGRA10_XR_sRGB: return PIPE_FORMAT_R16G16B16A16_FLOAT;\n"
+          new_vf = (
+              "    case (MTLPixelFormat)550: case (MTLPixelFormat)551: return PIPE_FORMAT_R16G16B16A16_FLOAT;\n"
+              "    case MTLPixelFormatBGRA10_XR: case MTLPixelFormatBGRA10_XR_sRGB: return PIPE_FORMAT_R16G16B16A16_FLOAT;\n"
+          )
+          assert vf.count(old_vf) == 1, "vmg_formats.m anchor not found!"
+          vf = vf.replace(old_vf, new_vf, 1)
+          open(vf_p, "w").write(vf)
+
+          cm_p = "gpu/driver/metal/VMCommon.m"
+          cm = open(cm_p).read()
+          old_cm = "    case MTLPixelFormatDepth32Float_Stencil8: case MTLPixelFormatBGRA10_XR: case MTLPixelFormatBGRA10_XR_sRGB:\n"
+          new_cm = (
+              "    case MTLPixelFormatDepth32Float_Stencil8: case (MTLPixelFormat)550: case (MTLPixelFormat)551:\n"
+              "    case MTLPixelFormatBGRA10_XR: case MTLPixelFormatBGRA10_XR_sRGB:\n"
+          )
+          assert cm.count(old_cm) == 1, "VMCommon.m anchor not found!"
+          cm = cm.replace(old_cm, new_cm, 1)
+          open(cm_p, "w").write(cm)
+
           sc_p = "gpu/driver/vmg_screen.c"
           sc = open(sc_p).read()
           old_sc1 = "    if ((d->mtl_format == 554 || d->mtl_format == 555) && !d->rotation) {\n"
           new_sc1 = (
-              "    if ((d->mtl_format == 552 || d->mtl_format == 553 || d->mtl_format == 554 || d->mtl_format == 555) && !d->rotation) {\n"
+              "    if ((d->mtl_format == 550 || d->mtl_format == 551 || d->mtl_format == 552 || d->mtl_format == 553 || d->mtl_format == 554 || d->mtl_format == 555) && !d->rotation) {\n"
           )
           assert sc.count(old_sc1) == 1, "vmg_screen.c xr import anchor not found!"
           sc = sc.replace(old_sc1, new_sc1, 1)
@@ -62,21 +83,107 @@ jobs:
           new_sc2 = (
               "bool vmg_texture_is_xr(const vmg_texture *t) {\n"
               "    return t->mtl_format == 554 || t->mtl_format == 555 ||\n"
-              "           ((t->mtl_format == 552 || t->mtl_format == 553) && t->surface_copy);\n"
+              "           ((t->mtl_format == 550 || t->mtl_format == 551 || t->mtl_format == 552 || t->mtl_format == 553) && t->surface_copy);\n"
               "}\n"
           )
           assert sc.count(old_sc2) == 1, "vmg_screen.c vmg_texture_is_xr anchor not found!"
           sc = sc.replace(old_sc2, new_sc2, 1)
 
           old_sc3 = "        out[c] = _mesa_float_to_half(t->mtl_format == 555 ? srgb_ext(v, true) : v);\n"
-          new_sc3 = "        out[c] = _mesa_float_to_half((t->mtl_format == 553 || t->mtl_format == 555) ? srgb_ext(v, true) : v);\n"
+          new_sc3 = "        out[c] = _mesa_float_to_half((t->mtl_format == 551 || t->mtl_format == 553 || t->mtl_format == 555) ? srgb_ext(v, true) : v);\n"
           assert sc.count(old_sc3) == 1, "vmg_screen.c unpack srgb anchor not found!"
           sc = sc.replace(old_sc3, new_sc3, 1)
 
           old_sc4 = "        if (t->mtl_format == 555) v = srgb_ext(v, false);\n"
-          new_sc4 = "        if (t->mtl_format == 553 || t->mtl_format == 555) v = srgb_ext(v, false);\n"
+          new_sc4 = "        if (t->mtl_format == 551 || t->mtl_format == 553 || t->mtl_format == 555) v = srgb_ext(v, false);\n"
           assert sc.count(old_sc4) == 1, "vmg_screen.c pack srgb anchor not found!"
           sc = sc.replace(old_sc4, new_sc4, 1)
+
+          # Copy plane 1 (A8 alpha) for bi-planar 'b3a8' (550/551) in vmg_exec.c xr_copy()
+          ex_p = "gpu/driver/vmg_exec.c"
+          ex = open(ex_p).read()
+          old_ex_inc = '#include "util/u_math.h"\n'
+          new_ex_inc = '#include "util/u_math.h"\n#include "util/half_float.h"\n#include <math.h>\n'
+          assert ex.count(old_ex_inc) == 1, "vmg_exec.c include anchor not found!"
+          ex = ex.replace(old_ex_inc, new_ex_inc, 1)
+          old_ex_fn = (
+              "static void xr_copy(vmg_device *dev, vmg_texture *t, uint8_t *base, size_t bpr, bool to_texture)\n"
+              "{\n"
+              "    uint32_t w = t->res->width0, h = t->res->height0;\n"
+              "    struct pipe_box box;\n"
+              "    u_box_2d(0, 0, (int)w, (int)h, &box);\n"
+              "    if (to_texture) {\n"
+              "        uint16_t *tmp = malloc((size_t)w * h * 8);\n"
+              "        if (!tmp) return;\n"
+              "        for (uint32_t y = 0; y < h; y++)\n"
+              "            for (uint32_t x = 0; x < w; x++) {\n"
+              "                uint32_t p;\n"
+              "                memcpy(&p, base + y * bpr + x * 4, 4);\n"
+              "                vmg_xr_unpack(t, p, tmp + 4 * ((size_t)y * w + x));\n"
+              "            }\n"
+              "        dev->pipe->texture_subdata(dev->pipe, t->res, 0, PIPE_MAP_WRITE, &box, tmp, w * 8, 0);\n"
+              "        free(tmp);\n"
+              "        return;\n"
+              "    }\n"
+              "    struct pipe_transfer *x = NULL;\n"
+              "    uint8_t *m = dev->pipe->texture_map(dev->pipe, t->res, 0, PIPE_MAP_READ, &box, &x);\n"
+              "    if (!m) return;\n"
+              "    for (uint32_t y = 0; y < h; y++)\n"
+              "        for (uint32_t i = 0; i < w; i++) {\n"
+              "            uint16_t px[4];\n"
+              "            memcpy(px, m + y * x->stride + i * 8, 8);\n"
+              "            uint32_t p = vmg_xr_pack(t, px);\n"
+              "            memcpy(base + y * bpr + i * 4, &p, 4);\n"
+              "        }\n"
+              "    dev->pipe->texture_unmap(dev->pipe, x);\n"
+              "}\n"
+          )
+          new_ex_fn = (
+              "static void xr_copy(vmg_device *dev, vmg_texture *t, IOSurfaceRef s, uint8_t *base, size_t bpr, bool to_texture)\n"
+              "{\n"
+              "    uint32_t w = t->res->width0, h = t->res->height0;\n"
+              "    bool has_alpha = (t->mtl_format == 550 || t->mtl_format == 551) && s && IOSurfaceGetPlaneCount(s) >= 2;\n"
+              "    uint8_t *abase = has_alpha ? IOSurfaceGetBaseAddressOfPlane(s, 1) : NULL;\n"
+              "    size_t abpr = has_alpha ? IOSurfaceGetBytesPerRowOfPlane(s, 1) : 0;\n"
+              "    if (has_alpha && (!abase || abpr < w)) has_alpha = false;\n"
+              "    struct pipe_box box;\n"
+              "    u_box_2d(0, 0, (int)w, (int)h, &box);\n"
+              "    if (to_texture) {\n"
+              "        uint16_t *tmp = malloc((size_t)w * h * 8);\n"
+              "        if (!tmp) return;\n"
+              "        for (uint32_t y = 0; y < h; y++)\n"
+              "            for (uint32_t x = 0; x < w; x++) {\n"
+              "                uint32_t p;\n"
+              "                uint16_t *dst = tmp + 4 * ((size_t)y * w + x);\n"
+              "                memcpy(&p, base + y * bpr + x * 4, 4);\n"
+              "                vmg_xr_unpack(t, p, dst);\n"
+              "                if (has_alpha) dst[3] = _mesa_float_to_half((float)abase[y * abpr + x] / 255.0f);\n"
+              "            }\n"
+              "        dev->pipe->texture_subdata(dev->pipe, t->res, 0, PIPE_MAP_WRITE, &box, tmp, w * 8, 0);\n"
+              "        free(tmp);\n"
+              "        return;\n"
+              "    }\n"
+              "    struct pipe_transfer *x = NULL;\n"
+              "    uint8_t *m = dev->pipe->texture_map(dev->pipe, t->res, 0, PIPE_MAP_READ, &box, &x);\n"
+              "    if (!m) return;\n"
+              "    for (uint32_t y = 0; y < h; y++)\n"
+              "        for (uint32_t i = 0; i < w; i++) {\n"
+              "            uint16_t px[4];\n"
+              "            memcpy(px, m + y * x->stride + i * 8, 8);\n"
+              "            uint32_t p = vmg_xr_pack(t, px);\n"
+              "            memcpy(base + y * bpr + i * 4, &p, 4);\n"
+              "            if (has_alpha) abase[y * abpr + i] = (uint8_t)CLAMP(lroundf(_mesa_half_to_float(px[3]) * 255.0f), 0, 255);\n"
+              "        }\n"
+              "    dev->pipe->texture_unmap(dev->pipe, x);\n"
+              "}\n"
+          )
+          assert ex.count(old_ex_fn) == 1, "vmg_exec.c xr_copy anchor not found!"
+          ex = ex.replace(old_ex_fn, new_ex_fn, 1)
+          old_ex_call = "    } else if (vmg_texture_is_xr(t) && s) {\n        xr_copy(dev, t, base, bpr, to_texture);\n"
+          new_ex_call = "    } else if (vmg_texture_is_xr(t) && s) {\n        xr_copy(dev, t, s, base, bpr, to_texture);\n"
+          assert ex.count(old_ex_call) == 1, "vmg_exec.c xr_copy call anchor not found!"
+          ex = ex.replace(old_ex_call, new_ex_call, 1)
+          open(ex_p, "w").write(ex)
 
           # 3) Enable VMG_TSMTL_LOG=1 from vmg.env so TSMtlLog/Error/Unimplemented
           #    messages land in VMG_STDERR instead of disappearing into os_log.
