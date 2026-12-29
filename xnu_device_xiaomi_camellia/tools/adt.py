@@ -296,7 +296,15 @@ def build_adt() -> bytes:
         ("reg", u64(PANIC_BASE, PANIC_LOG_SIZE)),
     ])
 
-    children = [chosen, defaults, cpu_node, arm_io, fbcon, buttons, pram]
+    # bsd/dev/mapple_ufs.c: MT6833 ufshci@11270000 (size 0x2300, identical to MT6781).
+    # Read-only by default unless boot-arg mp_ufsrw=1 is explicitly set.
+    ufs = pack_node("mapple-ufs", [
+        next_ph(),
+        ("compatible", cstr("mediatek,mt8183-ufshci")),
+        ("reg", u64(0x11270000, 0x2300)),
+    ])
+
+    children = [chosen, defaults, cpu_node, arm_io, fbcon, ufs, buttons, pram]
 
     # Merge real D321AP /product node (from dl/product.adt) so MobileGestalt
     # and SpringBoard get the genuine iPhone XS identity without storing the
