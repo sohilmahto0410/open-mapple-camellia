@@ -147,7 +147,7 @@ private:
 	uint32_t                fDownMap;
 	uint32_t                fLastX[NVT_MAX_FINGERS];
 	uint32_t                fLastY[NVT_MAX_FINGERS];
-	uint32_t                fReports, fBadLogs;
+	uint32_t                fReports, fBadLogs, fIdleStreak;
 };
 
 OSDefineMetaClassAndStructors(NVTTS, MappleHIDTouch);
@@ -306,11 +306,19 @@ NVTTS::readReport(void)
 		if (buf[i] != 0xFF) anyNonFF = true;
 	}
 	if (!anyNonZero || !anyNonFF) {
+		if (fDownMap != 0 && ++fIdleStreak <= 3) {
+			/* Keep finger state across brief SPI idle glitches during fast drags. */
+			if (fMode == 1) {
+				fTimer->setTimeoutMS(NVT_STALE_MS);
+			}
+			return;
+		}
 		if (fLog && fBadLogs++ < 10) {
 			IOLog("NVT: idle/bad hdr %02x %02x %02x %02x\n", buf[0], buf[1], buf[2], buf[3]);
 		}
 		return;
 	}
+	fIdleStreak = 0;
 
 	uint32_t seen = 0;
 	for (uint32_t i = 0; i < NVT_MAX_FINGERS; i++) {

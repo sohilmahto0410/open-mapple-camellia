@@ -442,6 +442,15 @@ jobs:
                   "#define MT6359_VGPU11_DA_EN      0x15a8u\n"
                   "#define MT6359_VSRAM_OTH_MON     0x1f0cu\n"
                   "#define MT6359_VSRAM_OTH_VOSEL1  0x1f10u\n"
+                  "#define MT6359_VGPU12_DA_VOSEL   0x1626u\n"
+                  "#define MT6359_VGPU12_DA_EN      0x1628u\n"
+                  "#define MT6359_VPROC2_DA_VOSEL   0x17a6u\n"
+                  "#define MT6359_VPROC2_DA_EN      0x17a8u\n"
+                  "#define MT6359_VCORE_DA_VOSEL    0x1526u\n"
+                  "#define MT6359_VCORE_DA_EN       0x1528u\n"
+                  "#define INFRA_PROT2_SET          0x714u\n"
+                  "#define INFRA_PROT2_CLR          0x718u\n"
+                  "#define INFRA_PROT2_STA1         0x724u\n"
                   "#endif\n",
               ),
               (
@@ -635,9 +644,15 @@ jobs:
                   "\tmt6359_read_pmic(MT6359_VSRAM_MD_MON, &sme); mt6359_read_pmic(MT6359_VSRAM_MD_VOSEL1, &smv);\n"
                   "\tmt6359_read_pmic(MT6359_VGPU11_DA_EN, &g1e); mt6359_read_pmic(MT6359_VGPU11_DA_VOSEL, &g1v);\n"
                   "\tmt6359_read_pmic(MT6359_VSRAM_OTH_MON, &soe); mt6359_read_pmic(MT6359_VSRAM_OTH_VOSEL1, &sov);\n"
+                  "\tuint16_t g2e = 0, g2v = 0, p2e = 0, p2v = 0, vce = 0, vcv = 0;\n"
+                  "\tmt6359_read_pmic(MT6359_VGPU12_DA_EN, &g2e); mt6359_read_pmic(MT6359_VGPU12_DA_VOSEL, &g2v);\n"
+                  "\tmt6359_read_pmic(MT6359_VPROC2_DA_EN, &p2e); mt6359_read_pmic(MT6359_VPROC2_DA_VOSEL, &p2v);\n"
+                  "\tmt6359_read_pmic(MT6359_VCORE_DA_EN, &vce); mt6359_read_pmic(MT6359_VCORE_DA_VOSEL, &vcv);\n"
                   "\tv[2] = g1e; v[3] = g1v; v[6] = soe; v[7] = sov;\n"
-                  "\tsay(out, end, \"mt6359: vproc1 da=%04x/%04x vsram_md=%04x/%04x vgpu11=%04x/%04x vsram_oth=%04x/%04x\\n\",\n"
+                  "\tsay(out, end, \"mt6359: vproc1=%04x/%04x vsram_md=%04x/%04x vgpu11=%04x/%04x vsram_oth=%04x/%04x\\n\",\n"
                   "\t    p1e, p1v, sme, smv, g1e, g1v, soe, sov);\n"
+                  "\tsay(out, end, \"mt6359b: vgpu12=%04x/%04x vproc2=%04x/%04x vcore=%04x/%04x prot2=%08x/%08x\\n\",\n"
+                  "\t    g2e, g2v, p2e, p2v, vce, vcv, rd32(fInfra, 0x710), rd32(fInfra, INFRA_PROT2_STA1));\n"
                   "#else\n"
                   "\tfPwrap->readPMIC(PMIC_VGPU_EN, &v[0]);\n"
                   "\tfPwrap->readPMIC(PMIC_VGPU_VOSEL, &v[1]);\n"
@@ -666,6 +681,53 @@ jobs:
                   "\t\tfDvfsFast = fDvfsFastMax;\n"
                   "\t}\n"
                   "#endif\n",
+              ),
+              (
+                  "static const struct { uint32_t set, clr, sta, mask; } gMfgProt[4] = {\n"
+                  "\t{ INFRA_PROT1_SET, INFRA_PROT1_CLR, INFRA_PROT1_STA1, 0x18000000 },\n"
+                  "\t{ INFRA_PROT_SET, INFRA_PROT_CLR, INFRA_PROT_STA1, 0x00600000 },\n"
+                  "\t{ INFRA_PROT_SET, INFRA_PROT_CLR, INFRA_PROT_STA1, 0x02000000 },\n"
+                  "\t{ INFRA_PROT1_SET, INFRA_PROT1_CLR, INFRA_PROT1_STA1, 0x20000000 },\n"
+                  "};\n",
+                  "/* Exact MT6833 MFG1 bus-protect table from camellia lk_a.bin (0x1a924..0x1aa98). */\n"
+                  "#if defined(ARM64_BOARD_CONFIG_MT6833)\n"
+                  "static const struct { uint32_t set, clr, sta, mask; } gMfgProt[4] = {\n"
+                  "\t{ INFRA_PROT1_SET, INFRA_PROT1_CLR, INFRA_PROT1_STA1, 0x00200000 },\n"
+                  "\t{ INFRA_PROT2_SET, INFRA_PROT2_CLR, INFRA_PROT2_STA1, 0x00000060 },\n"
+                  "\t{ INFRA_PROT_SET,  INFRA_PROT_CLR,  INFRA_PROT_STA1,  0x00600000 },\n"
+                  "\t{ INFRA_PROT2_SET, INFRA_PROT2_CLR, INFRA_PROT2_STA1, 0x00000080 },\n"
+                  "};\n"
+                  "#else\n"
+                  "static const struct { uint32_t set, clr, sta, mask; } gMfgProt[4] = {\n"
+                  "\t{ INFRA_PROT1_SET, INFRA_PROT1_CLR, INFRA_PROT1_STA1, 0x18000000 },\n"
+                  "\t{ INFRA_PROT_SET, INFRA_PROT_CLR, INFRA_PROT_STA1, 0x00600000 },\n"
+                  "\t{ INFRA_PROT_SET, INFRA_PROT_CLR, INFRA_PROT_STA1, 0x02000000 },\n"
+                  "\t{ INFRA_PROT1_SET, INFRA_PROT1_CLR, INFRA_PROT1_STA1, 0x20000000 },\n"
+                  "};\n"
+                  "#endif\n",
+              ),
+              (
+                  "\tset32(fSpm, con, PWR_ON);\n"
+                  "\tset32(fSpm, con, PWR_ON_2ND);\n"
+                  "\tif (!pollUs(1000, [&]{ return (rd32(fSpm, SPM_PWR_STATUS) & bit) && (rd32(fSpm, SPM_PWR_STATUS_2ND) & bit); })) {\n"
+                  "\t\tsay(out, end, \"  MFG%u: no power ack (pwr_con 0x%08x status 0x%08x/0x%08x)\\n\", n, rd32(fSpm, con),\n"
+                  "\t\t    rd32(fSpm, SPM_PWR_STATUS), rd32(fSpm, SPM_PWR_STATUS_2ND));\n"
+                  "\t\treturn false;\n"
+                  "\t}\n",
+                  "#if defined(ARM64_BOARD_CONFIG_MT6833)\n"
+                  "\twr32(fSpm, SPM_POWERON_CONFIG_EN, SPM_PROJECT_KEY);\n"
+                  "#endif\n"
+                  "\tset32(fSpm, con, PWR_ON);\n"
+                  "\tIODelay(2);\n"
+                  "\tset32(fSpm, con, PWR_ON_2ND);\n"
+                  "\tif (!pollUs(20000, [&]{ return (rd32(fSpm, SPM_PWR_STATUS) & bit) && (rd32(fSpm, SPM_PWR_STATUS_2ND) & bit); })) {\n"
+                  "\t\tsay(out, end, \"  MFG%u: no power ack (pwr_con 0x%08x status 0x%08x/0x%08x other 0x%08x)\\n\", n, rd32(fSpm, con),\n"
+                  "\t\t    rd32(fSpm, SPM_PWR_STATUS), rd32(fSpm, SPM_PWR_STATUS_2ND), rd32(fSpm, 0x178));\n"
+                  "\t\tsay(out, end, \"  MFG0..3: %08x %08x %08x %08x | prot %08x/%08x/%08x\\n\",\n"
+                  "\t\t    rd32(fSpm, 0x308), rd32(fSpm, 0x30c), rd32(fSpm, 0x310), rd32(fSpm, 0x314),\n"
+                  "\t\t    rd32(fInfra, 0x220), rd32(fInfra, 0x250), rd32(fInfra, 0x710));\n"
+                  "\t\treturn false;\n"
+                  "\t}\n",
               ),
               (
                   "\tif (!mfgOn(out, end)) {\n"
