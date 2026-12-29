@@ -1,0 +1,57 @@
+name: Build MappleMTLDriver.bundle (iOS arm64, Mali Valhall)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-mtl:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Check Xcode & iOS SDK
+        run: |
+          ls -d /Applications/Xcode*.app
+          DEV=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+          echo "DEVELOPER_DIR=$DEV/Contents/Developer" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$DEV/Contents/Developer" xcrun --sdk iphoneos --show-sdk-path
+          DEVELOPER_DIR="$DEV/Contents/Developer" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install Homebrew dependencies for Mesa Panfrost
+        run: |
+          brew install llvm spirv-llvm-translator spirv-tools zstd pkgconf
+          BREW=$(brew --prefix)
+          echo "BREW_PREFIX=$BREW" >> "$GITHUB_ENV"
+          echo "LLVM_PREFIX=$BREW/opt/llvm" >> "$GITHUB_ENV"
+          echo "$BREW/bin" >> "$GITHUB_PATH"
+          echo "$BREW/opt/llvm/bin" >> "$GITHUB_PATH"
+
+      - name: Clone open-mapple/mapple_gpu_mali
+        run: |
+          git clone --depth 1 https://github.com/open-mapple/mapple_gpu_mali.git gpu
+
+      - name: Build Mesa (host compilers) + iOS Panfrost + MappleMTLDriver.bundle
+        run: |
+          cd gpu
+          export JOBS=$(sysctl -n hw.ncpu)
+          echo "Using JOBS=$JOBS, BREW_PREFIX=$BREW_PREFIX, LLVM_PREFIX=$LLVM_PREFIX"
+          # Ensure macos-native.ini points at the runner's Homebrew prefix (Intel or Apple Silicon).
+          if [ "$BREW_PREFIX" != "/opt/homebrew" ]; then
+            sed -i '' "s|/opt/homebrew|$BREW_PREFIX|g" mesa/cross/macos-native.ini mesa/build.sh
+          fi
+          bash mesa/build.sh macos-nosmoke
+          bash ios/build.sh mesa
+          bash ios/build.sh driver
+          xcrun strip -S ios/out/MappleMTLDriver.bundle/MappleMTLDriver || true
+          codesign -s - -f ios/out/MappleMTLDriver.bundle
+          ls -laR ios/out/MappleMTLDriver.bundle
+          file ios/out/MappleMTLDriver.bundle/MappleMTLDriver
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent ios/out/MappleMTLDriver.bundle dist/MappleMTLDriver.bundle.zip
+          ls -lh dist/MappleMTLDriver.bundle.zip
+
+      - name: Upload MappleMTLDriver.bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MappleMTLDriver-ios
+          path: gpu/dist/MappleMTLDriver.bundle.zip
+          retention-days: 30

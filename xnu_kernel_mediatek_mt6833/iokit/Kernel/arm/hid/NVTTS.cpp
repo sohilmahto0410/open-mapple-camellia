@@ -92,9 +92,7 @@ private:
 		return (*(volatile uint32_t *)(fGPIO + GPIO_DIN + bank) & bit) != 0;
 	}
 	inline void spiDelay(void) {
-		for (volatile int d = 0; d < 4; d++) {
-			__asm__ volatile("yield");
-		}
+		IODelay(1); /* ~1 us half-period (~500 kHz Mode 0) prevents NT36672C MISO 0xFF bit-leaks */
 	}
 	uint8_t spiXferByte(uint8_t tx) {
 		uint8_t rx = 0;
@@ -131,6 +129,7 @@ private:
 		spiDelay();
 		gpioSet(fCS, true);
 	}
+	uint32_t parseReport(const uint8_t *buf, uint32_t *xs, uint32_t *ys);
 	void liftAll(const char *why);
 	void readReport(void);
 
@@ -293,12 +292,9 @@ NVTTS::liftAll(const char *why)
 	fDownMap = 0;
 }
 
-void
-NVTTS::readReport(void)
+uint32_t
+NVTTS::parseReport(const uint8_t *buf, uint32_t *xs, uint32_t *ys)
 {
-	uint8_t buf[NVT_POINT_BYTES];
-	nvtRead(fEventBuf, buf, sizeof(buf));
-
 	/* All 0x00 or 0xFF means bus idle / no firmware response. */
 	bool anyNonZero = false, anyNonFF = false;
 	for (uint32_t i = 0; i < 8; i++) {
@@ -306,20 +302,8 @@ NVTTS::readReport(void)
 		if (buf[i] != 0xFF) anyNonFF = true;
 	}
 	if (!anyNonZero || !anyNonFF) {
-		if (fDownMap != 0 && ++fIdleStreak <= 3) {
-			/* Keep finger state across brief SPI idle glitches during fast drags. */
-			if (fMode == 1) {
-				fTimer->setTimeoutMS(NVT_STALE_MS);
-			}
-			return;
-		}
-		if (fLog && fBadLogs++ < 10) {
-			IOLog("NVT: idle/bad hdr %02x %02x %02x %02x\n", buf[0], buf[1], buf[2], buf[3]);
-		}
-		return;
+		return 0xFFFFFFFFu;
 	}
-	fIdleStreak = 0;
-
 	uint32_t seen = 0;
 	for (uint32_t i = 0; i < NVT_MAX_FINGERS; i++) {
 		uint32_t off = i * 6u; /* nvtRead already skipped cmd+dummy bytes */
@@ -334,22 +318,92 @@ NVTTS::readReport(void)
 		}
 		uint32_t f = rawId - 1u;
 		if (st == 1 || st == 2 || st == 3) {
+			uint8_t w = buf[off + 4];
+			uint8_t p = buf[off + 5];
+			/* Reject floating/noisy SPI reads where width/pressure are both 0xFF. */
+			if (w == 0xFF && p == 0xFF) {
+				continue;
+			}
 			uint32_t x = ((uint32_t)buf[off + 1] << 4) | (buf[off + 3] >> 4);
 			uint32_t y = ((uint32_t)buf[off + 2] << 4) | (buf[off + 3] & 0x0Fu);
 			if (x >= fPanelW || y >= fPanelH) {
 				continue;
 			}
-			fLastX[f] = x;
-			fLastY[f] = y;
+			xs[f] = x;
+			ys[f] = y;
 			seen |= (1u << f);
-			if (fLog && !(fDownMap & (1u << f))) {
-				IOLog("NVT: f%u down %u,%u\n", f, x, y);
-			}
-			touch((int)f, true, (int)x, (int)y);
 		}
 	}
+	return seen;
+}
+
+void
+NVTTS::readReport(void)
+{
+	uint8_t buf[NVT_POINT_BYTES];
+	uint32_t xs[NVT_MAX_FINGERS] = { 0 }, ys[NVT_MAX_FINGERS] = { 0 };
+	nvtRead(fEventBuf, buf, sizeof(buf));
+	uint32_t seen = parseReport(buf, xs, ys);
+	if (seen == 0xFFFFFFFFu) {
+		if (fDownMap != 0 && ++fIdleStreak <= 3) {
+			/* Keep finger state across brief SPI idle glitches during fast drags. */
+			if (fMode == 1) {
+				fTimer->setTimeoutMS(NVT_STALE_MS);
+			}
+			return;
+		}
+		if (fLog && fBadLogs++ < 10) {
+			IOLog("NVT: idle/bad hdr %02x %02x %02x %02x\n", buf[0], buf[1], buf[2], buf[3]);
+		}
+		return;
+	}
+	fIdleStreak = 0;
+
+	/* Double-read verify any newly appearing finger or huge single-frame jump (>300 px)
+	 * to kill transient SPI ghost touches (e.g. f3/f6/f7 at y=31,97) and bogus lift jumps. */
+	bool suspect = (seen & ~fDownMap) != 0;
+	for (uint32_t f = 0; !suspect && f < NVT_MAX_FINGERS; f++) {
+		if ((seen & fDownMap & (1u << f))) {
+			int dx = (int)xs[f] - (int)fLastX[f];
+			int dy = (int)ys[f] - (int)fLastY[f];
+			if (dx < -300 || dx > 300 || dy < -300 || dy > 300) {
+				suspect = true;
+			}
+		}
+	}
+	if (suspect) {
+		uint8_t buf2[NVT_POINT_BYTES];
+		uint32_t xs2[NVT_MAX_FINGERS] = { 0 }, ys2[NVT_MAX_FINGERS] = { 0 };
+		IODelay(150);
+		nvtRead(fEventBuf, buf2, sizeof(buf2));
+		uint32_t seen2 = parseReport(buf2, xs2, ys2);
+		if (seen2 == 0xFFFFFFFFu) {
+			return;
+		}
+		uint32_t confirmed = 0;
+		for (uint32_t f = 0; f < NVT_MAX_FINGERS; f++) {
+			if ((seen & seen2) & (1u << f)) {
+				int dx = (int)xs[f] - (int)xs2[f];
+				int dy = (int)ys[f] - (int)ys2[f];
+				if (dx >= -48 && dx <= 48 && dy >= -48 && dy <= 48) {
+					xs[f] = xs2[f];
+					ys[f] = ys2[f];
+					confirmed |= (1u << f);
+				}
+			}
+		}
+		seen = confirmed;
+	}
+
 	for (uint32_t f = 0; f < NVT_MAX_FINGERS; f++) {
-		if ((fDownMap & (1u << f)) && !(seen & (1u << f))) {
+		if (seen & (1u << f)) {
+			fLastX[f] = xs[f];
+			fLastY[f] = ys[f];
+			if (fLog && !(fDownMap & (1u << f))) {
+				IOLog("NVT: f%u down %u,%u\n", f, xs[f], ys[f]);
+			}
+			touch((int)f, true, (int)xs[f], (int)ys[f]);
+		} else if (fDownMap & (1u << f)) {
 			if (fLog) {
 				IOLog("NVT: f%u up %u,%u\n", f, fLastX[f], fLastY[f]);
 			}
