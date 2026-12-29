@@ -451,6 +451,40 @@ jobs:
                   "\tsay(out, end, \"mfgcfg: cg 0x%08x async 0x%08x/0x%08x global 0x%08x qchannel 0x%08x\\n\",\n",
               ),
               (
+                  "\t/* clock gate, then the mfgcfg setup gpufreq does after power on */\n"
+                  "\twr32(fMfgcfg, MFG_CG_CLR, MFG_CG_BG3D);\n",
+                  "\t/* clock gate, then the mfgcfg setup gpufreq does after power on */\n"
+                  "#if defined(ARM64_BOARD_CONFIG_MT6833)\n"
+                  "\t/* Exact lk_a.bin (0x1aa66..0x1aa98) protRelease + cold-boot settle + proven task-4102 mfgcfg state */\n"
+                  "\twr32(fInfra, INFRA_PROT_CLR,  0x00600000u); IODelay(20);\n"
+                  "\twr32(fInfra, INFRA_PROT2_CLR, 0x00000080u); IODelay(20);\n"
+                  "\twr32(fInfra, INFRA_PROT1_CLR, 0x00200000u); IODelay(20);\n"
+                  "\twr32(fInfra, INFRA_PROT2_CLR, 0x00000060u); IODelay(500);\n"
+                  "\tIOLog(\"GPU: post-MFG3 prot=%08x/%08x/%08x clk4=%08x pll=%08x/%08x/%08x\\n\",\n"
+                  "\t    rd32(fInfra, INFRA_PROT_STA1), rd32(fInfra, INFRA_PROT1_STA1), rd32(fInfra, INFRA_PROT2_STA1),\n"
+                  "\t    rd32(fTopck, CK_CFG_0), rd32(fApmixed, PLL_MFG_CON0), rd32(fApmixed, PLL_MFG_CON1), rd32(fApmixed, PLL_MFG_PWR_CON0));\n"
+                  "\twr32(fMfgcfg, MFG_CG_CLR, 0xffffffffu);\n"
+                  "\twr32(fMfgcfg, MFG_ASYNC_CON,    0x03e00000u);\n"
+                  "\twr32(fMfgcfg, MFG_ASYNC_CON_1,  0x00000007u);\n"
+                  "\twr32(fMfgcfg, MFG_GLOBAL_CON,   0x00001001u);\n"
+                  "\twr32(fMfgcfg, MFG_QCHANNEL_CON, 0x00000010u);\n"
+                  "\tIODelay(200);\n"
+                  "#endif\n"
+                  "\twr32(fMfgcfg, MFG_CG_CLR, MFG_CG_BG3D);\n",
+              ),
+              (
+                  "\tuint32_t id = rd(GPU_ID);\n"
+                  "\tif (id == 0 || id == 0xffffffff) {\n",
+                  "\tuint32_t id = rd(GPU_ID);\n"
+                  "#if defined(ARM64_BOARD_CONFIG_MT6833)\n"
+                  "\tfor (int _r = 0; _r < 5 && (id == 0 || id == 0xffffffff); _r++) {\n"
+                  "\t\tIOSleep(5);\n"
+                  "\t\tid = rd(GPU_ID);\n"
+                  "\t}\n"
+                  "#endif\n"
+                  "\tif (id == 0 || id == 0xffffffff) {\n",
+              ),
+              (
                   "#include \"MT6358PMIC.h\"\n",
                   "#include \"MT6358PMIC.h\"\n"
                   "#if defined(ARM64_BOARD_CONFIG_MT6833)\n"
@@ -648,6 +682,7 @@ jobs:
                   "\t\treturn false;\n"
                   "\t}\n"
                   "\tIODelay(300); /* enable-ramp-delay = 200 us */\n"
+                  "\tIODelay(2000); /* extra cold-boot buck/LDO settle before MFG0..3 */\n"
                   "\tuint32_t _vge = 0, _vg = 0, _vse = 0, _vs = 0;\n"
                   "\trailsRead(&_vge, &_vg, &_vse, &_vs);\n"
                   "\tIOLog(\"GPU: MT6359P post: vproc1 en=%u sel=0x%x | vsram_md en=%u sel=0x%x\\n\", _vge, _vg, _vse, _vs);\n"

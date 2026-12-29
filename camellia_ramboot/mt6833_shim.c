@@ -338,6 +338,43 @@ void shim_main(void)
 	fb_bar(0, FB_HEIGHT, 0xFF002244U); /* dark navy = shim entered */
 	fb_bar(0, 80, 0xFF00CC44U);        /* green top bar = alive */
 
+	/* Clean leftover Android OVL overlay/extended layers (notifications, lock icon,
+	 * gesture pill) and force AFBC off + linear stride 4352 on the 0x9C000000 OVL. */
+	{
+		static const uintptr_t ovls[2] = { 0x14005000UL, 0x14006000UL };
+		for (int i = 0; i < 2; i++) {
+			uintptr_t b = ovls[i];
+			uint32_t en = rd32(b + 0x00c);
+			if (!(en & 1u)) continue;
+			uint32_t src = rd32(b + 0x02c);
+			uint32_t ext = rd32(b + 0x324);
+			uint32_t dp  = rd32(b + 0x024);
+			uint32_t con = rd32(b + 0x030);
+			uint32_t adr = rd32(b + 0xf40);
+			rlog_kv(i ? "ovl2l_src" : "ovl0_src", src);
+			rlog_kv(i ? "ovl2l_ext" : "ovl0_ext", ext);
+			rlog_kv(i ? "ovl2l_dp"  : "ovl0_dp",  dp);
+			rlog_kv(i ? "ovl2l_adr" : "ovl0_adr", adr);
+			if (ext) wr32(b + 0x324, 0u);          /* drop extended overlay layers */
+			if (adr == FB_BASE) {
+				wr32(b + 0x02c, 1u);               /* layer 0 only */
+				wr32(b + 0x024, dp & ~(1u << 4));  /* AFBC off (linear!) */
+				wr32(b + 0x030, con & ~(1u << 8)); /* opaque (alpha off) */
+				wr32(b + 0x038, (FB_HEIGHT << 16) | FB_WIDTH);
+				wr32(b + 0x03c, 0u);
+				wr32(b + 0x040, 0u);
+				wr32(b + 0x044, FB_STRIDE);
+			} else if (src & ~1u) {
+				wr32(b + 0x02c, src & 1u);         /* drop extra overlay layers 1..3 */
+			}
+		}
+		/* Kick DISP_MUTEX0 only if already enabled? Leave VSYNC shadow commit safe. */
+		rlog_kv("m4u_pt", rd32(0x14016000UL + 0x000));
+		rlog_kv("larb0_p0", rd32(0x14003000UL + 0x380));
+		rlog_kv("larb1_p0", rd32(0x14004000UL + 0x380));
+		dsb();
+	}
+
 	gicr_wake_and_clear();
 
 	const struct payload_hdr *p = (const struct payload_hdr *)PAYLOAD_PA;
@@ -406,11 +443,11 @@ void shim_main(void)
 	 * Draws 10 squares at y=300: GREEN = bit-exact, RED = corrupted! */
 	{
 		static const uint64_t want_fnv[10] = {
-			0x83e7330da557613bULL, 0x1a3a0b80fb5a6ae4ULL,
-			0xcf633bfb59226098ULL, 0x9204cdfa51f04afaULL,
-			0x7e2716f0ea8b8e75ULL, 0xbb620292f77483a3ULL,
-			0xc0d1cc753f3b9f9fULL, 0x314885fa8c8020a6ULL,
-			0xccb64b05cf60b2b0ULL, 0xc6e26a5bb9dbefcaULL,
+			0xf6add020c3328276ULL, 0x76e4984ec0f5c143ULL,
+			0xb22cc1afd208db52ULL, 0x936999c44934fa3fULL,
+			0x638c5aa8b67112a1ULL, 0xbb620292f77483a3ULL,
+			0x86ba41f6d831aa03ULL, 0x9e78562731d8ed22ULL,
+			0xccb64b05cf60b2b0ULL, 0x6eac6127a796969fULL,
 		};
 		int any_bad = 0;
 		for (uint32_t i = 0; i < p->nsegs && i < 10; i++) {
