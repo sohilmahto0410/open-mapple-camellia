@@ -58,6 +58,7 @@ public:
 	virtual void free(void) APPLE_KEXT_OVERRIDE;
 	virtual IOWorkLoop *getWorkLoop(void) const APPLE_KEXT_OVERRIDE;
 	bool readPMIC(uint16_t addr, uint16_t *out);
+	bool writePMICGpu(uint16_t addr, uint16_t val);
 	static MT6359Keys  *gInstance;
 
 protected:
@@ -142,6 +143,32 @@ MT6359Keys::readPMIC(uint16_t addr, uint16_t *out)
 	return ok;
 }
 
+bool
+MT6359Keys::writePMICGpu(uint16_t addr, uint16_t val)
+{
+	/* Hard allowlist: ONLY MT6359P GPU rails verified from live.dtb //gpufreq
+	 * (buck_vproc1 phandle 106, ldo_vsram_md phandle 107) and torvalds/linux
+	 * include/linux/mfd/mt6359p/registers.h. */
+	if (addr != 0x1708u && addr != 0x172eu && addr != 0x1f2eu && addr != 0x1b4au) {
+		return false;
+	}
+	if (fLock == NULL) {
+		return false;
+	}
+	IOLockLock(fLock);
+	if (getFsm() == SWINF_FSM_WFVLDCLR) {
+		wr32(fOffVldClr, 1u);
+	}
+	bool ok = waitFsm(SWINF_FSM_IDLE);
+	if (ok) {
+		wr32(fOffCmd + 4u, (uint32_t)val);          /* SWINF_2_WDATA_31_0 */
+		wr32(fOffCmd, (1u << 29) | (uint32_t)addr); /* write: bit 29 = 1 */
+		ok = waitFsm(SWINF_FSM_IDLE);
+	}
+	IOLockUnlock(fLock);
+	return ok;
+}
+
 extern "C" int
 mt6359_read_pmic(uint16_t addr, uint16_t *out)
 {
@@ -149,6 +176,15 @@ mt6359_read_pmic(uint16_t addr, uint16_t *out)
 		return -1;
 	}
 	return MT6359Keys::gInstance->readPMIC(addr, out) ? 0 : -1;
+}
+
+extern "C" int
+mt6359_write_pmic_gpu(uint16_t addr, uint16_t val)
+{
+	if (MT6359Keys::gInstance == NULL) {
+		return -1;
+	}
+	return MT6359Keys::gInstance->writePMICGpu(addr, val) ? 0 : -1;
 }
 
 bool
