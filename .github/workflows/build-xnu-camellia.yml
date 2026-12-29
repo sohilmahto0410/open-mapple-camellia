@@ -430,6 +430,27 @@ jobs:
                   "#if defined(MT6781) || defined(ARM64_BOARD_CONFIG_MT6833)\n",
               ),
               (
+                  "\t\tchar buf[1024];\n",
+                  "\t\tchar buf[4096];\n",
+              ),
+              (
+                  "\t\tsay(out, end, \"GPU_ID 0x%08x: the GPU does not answer\\n\", id);\n",
+                  "\t\tIOLog(\"GPU: maliInit GPU_ID=0x%08x no answer\\n\", id);\n"
+                  "\t\tsay(out, end, \"GPU_ID 0x%08x: the GPU does not answer\\n\", id);\n",
+              ),
+              (
+                  "\t\tsay(out, end, \"GPU_ID 0x%08x: reset did not complete\\n\", id);\n",
+                  "\t\tIOLog(\"GPU: maliInit GPU_ID=0x%08x softReset failed\\n\", id);\n"
+                  "\t\tsay(out, end, \"GPU_ID 0x%08x: reset did not complete\\n\", id);\n",
+              ),
+              (
+                  "\tsay(out, end, \"mfgcfg: cg 0x%08x async 0x%08x/0x%08x global 0x%08x qchannel 0x%08x\\n\",\n",
+                  "\tIOLog(\"GPU: mfgcfg cg=0x%08x async=0x%08x/0x%08x global=0x%08x qch=0x%08x\\n\",\n"
+                  "\t    rd32(fMfgcfg, MFG_CG_CON), rd32(fMfgcfg, MFG_ASYNC_CON), rd32(fMfgcfg, MFG_ASYNC_CON_1),\n"
+                  "\t    rd32(fMfgcfg, MFG_GLOBAL_CON), rd32(fMfgcfg, MFG_QCHANNEL_CON));\n"
+                  "\tsay(out, end, \"mfgcfg: cg 0x%08x async 0x%08x/0x%08x global 0x%08x qchannel 0x%08x\\n\",\n",
+              ),
+              (
                   "#include \"MT6358PMIC.h\"\n",
                   "#include \"MT6358PMIC.h\"\n"
                   "#if defined(ARM64_BOARD_CONFIG_MT6833)\n"
@@ -751,11 +772,8 @@ jobs:
                   "\tIODelay(2);\n"
                   "\tset32(fSpm, con, PWR_ON_2ND);\n"
                   "\tif (!pollUs(20000, [&]{ return (rd32(fSpm, SPM_PWR_STATUS) & bit) && (rd32(fSpm, SPM_PWR_STATUS_2ND) & bit); })) {\n"
-                  "\t\tsay(out, end, \"  MFG%u: no power ack (pwr_con 0x%08x status 0x%08x/0x%08x other 0x%08x)\\n\", n, rd32(fSpm, con),\n"
+                  "\t\tIOLog(\"GPU: MFG%u no power ack (pwr_con 0x%08x status 0x%08x/0x%08x other 0x%08x)\\n\", n, rd32(fSpm, con),\n"
                   "\t\t    rd32(fSpm, SPM_PWR_STATUS), rd32(fSpm, SPM_PWR_STATUS_2ND), rd32(fSpm, 0x178));\n"
-                  "\t\tsay(out, end, \"  MFG0..3: %08x %08x %08x %08x | prot %08x/%08x/%08x\\n\",\n"
-                  "\t\t    rd32(fSpm, 0x308), rd32(fSpm, 0x30c), rd32(fSpm, 0x310), rd32(fSpm, 0x314),\n"
-                  "\t\t    rd32(fInfra, 0x220), rd32(fInfra, 0x250), rd32(fInfra, 0x710));\n"
                   "\t\treturn false;\n"
                   "\t}\n",
               ),
@@ -775,12 +793,14 @@ jobs:
                   "\t\t\treturn (uint32_t)((26ULL * pcw) / (16384ULL * pd));\n"
                   "\t\t};\n"
                   "\t\tuint32_t _ll = rd32(fApmixed, 0x20c), _bl = rd32(fApmixed, 0x21c), _cci = rd32(fApmixed, 0x25c);\n"
-                  "\t\tsched_mapple_fast_cpus = 0xc0ULL; /* cpu6 & cpu7 (2x Cortex-A76) */\n"
-                  "\t\tsay(out, end, \"mt6833 cpuclk: LL=%u MHz BL=%u MHz CCI=%u MHz (fast_cpus=0xc0)\\n\", _mhz(_ll), _mhz(_bl), _mhz(_cci));\n"
+                  "\t\tuint32_t _blm = _mhz(_bl);\n"
+                  "\t\tsched_mapple_fast_cpus = (_blm >= 1500) ? 0xc0ULL : 0ULL;\n"
+                  "\t\tIOLog(\"GPU: mt6833 cpuclk LL=%u MHz BL=%u MHz CCI=%u MHz (fast_cpus=0x%llx)\\n\", _mhz(_ll), _blm, _mhz(_cci), sched_mapple_fast_cpus);\n"
                   "\t}\n"
                   "\tmfgDump(out, end);\n"
                   "#endif\n"
                   "\tif (!mfgOn(out, end)) {\n"
+                  "\t\tIOLog(\"GPU: mfgOn FAILED\\n\");\n"
                   "\t\tsay(out, end, \"MFG power-up failed: powering off again\\n\");\n",
               ),
           ]
