@@ -337,6 +337,7 @@ def build_adt() -> bytes:
             if pdict.get("name") == b"product\x00":
                 caps = {
                     "app-macho-architecture": cstr("arm64"),
+                    "artwork-display-gamut": cstr("sRGB"),
                     "graphics-featureset-class": cstr("APPLE3"),
                     "graphics-featureset-fallbacks": cstr("APPLE3v1:APPLE1:GLES2,0"),
                     "display-corner-radius": u32(38, 1),

@@ -331,8 +331,36 @@ jobs:
           )
           assert fbs.count(old_pwr) == 1, "MappleFramebuffer.cpp RequestPowerChange anchor count != 1!"
           fbs = fbs.replace(old_pwr, new_pwr, 1)
+          # Also decode bi-planar 'b3a8' (0x62336138, iOS 18 BGRA10_XR plane 0 = 32-bit BGR10_XR)
+          # so AppleCLCD converts it to BGRA8 instead of raw memcpy if ever selected.
+          fb_reps = [
+              (
+                  "#define MAPPLE_FB_FORMAT_L10R            0x6c313072\n",
+                  "#define MAPPLE_FB_FORMAT_L10R            0x6c313072\n"
+                  "#define MAPPLE_FB_FORMAT_B3A8            0x62336138\n",
+              ),
+              (
+                  "\tbool xr = fmt == MAPPLE_FB_FORMAT_W30R;\n",
+                  "\tbool xr = fmt == MAPPLE_FB_FORMAT_W30R || fmt == MAPPLE_FB_FORMAT_B3A8;\n",
+              ),
+              (
+                  "s->pixelFormat == MAPPLE_FB_FORMAT_L10R) ?",
+                  "s->pixelFormat == MAPPLE_FB_FORMAT_L10R || s->pixelFormat == MAPPLE_FB_FORMAT_B3A8) ?",
+              ),
+              (
+                  "\n\t\tbool convert = fmt == MAPPLE_FB_FORMAT_W30R || fmt == MAPPLE_FB_FORMAT_L10R ||\n",
+                  "\n\t\tbool convert = fmt == MAPPLE_FB_FORMAT_W30R || fmt == MAPPLE_FB_FORMAT_L10R || fmt == MAPPLE_FB_FORMAT_B3A8 ||\n",
+              ),
+              (
+                  "\n\t\t\tbool convert = fmt == MAPPLE_FB_FORMAT_W30R || fmt == MAPPLE_FB_FORMAT_L10R ||\n",
+                  "\n\t\t\tbool convert = fmt == MAPPLE_FB_FORMAT_W30R || fmt == MAPPLE_FB_FORMAT_L10R || fmt == MAPPLE_FB_FORMAT_B3A8 ||\n",
+              ),
+          ]
+          for old_r, new_r in fb_reps:
+              assert fbs.count(old_r) == 1, f"MappleFramebuffer.cpp b3a8 anchor count={fbs.count(old_r)} for {old_r!r}"
+              fbs = fbs.replace(old_r, new_r, 1)
           open(fb, "w").write(fbs)
-          print("Enabled AppleCLCD (MappleFramebuffer.cpp) + mp_fb_alwayson boot-arg for MT6833!")
+          print("Enabled AppleCLCD (MappleFramebuffer.cpp) + mp_fb_alwayson + b3a8 conversion for MT6833!")
 
           # Enable MTKEINT (apirq@1000b000, SPI 0xd4) for MT6833, masking & acking
           # all 151 lines BEFORE enabling parent level-high INTID 212 so stale Linux

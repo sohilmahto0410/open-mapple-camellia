@@ -29,6 +29,58 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/open-mapple/mapple_gpu_mali.git gpu
 
+      - name: Patch MappleMTLDriver for camellia iOS 18.7 (disable XR10 / handle b3a8)
+        run: |
+          python3 - <<'PY'
+          # 1) Force linear BGRA8 instead of extended-range bi-planar 'b3a8' (BGRA10_XR)
+          #    by returning NO from -[VMDevice supportsExtendedXR10Formats].
+          dev_p = "gpu/driver/metal/VMDevice.m"
+          dev = open(dev_p).read()
+          old_d = "- (BOOL)supportsPrimitiveMotionBlur { return NO; }\n"
+          new_d = (
+              "- (BOOL)supportsPrimitiveMotionBlur { return NO; }\n"
+              "- (BOOL)supportsExtendedXR10Formats { return NO; }\n"
+          )
+          assert dev.count(old_d) == 1, "VMDevice.m anchor not found!"
+          dev = dev.replace(old_d, new_d, 1)
+          open(dev_p, "w").write(dev)
+
+          # 2) Defensive fallback: if a client still wraps a 4-bpp 'b3a8' (BGRA10_XR)
+          #    IOSurface as MTLPixelFormatBGRA10_XR (552) or _sRGB (553), route it
+          #    through the existing 32-bit packed XR10 copy path instead of refusing it
+          #    for stride (width*8 > bpr).
+          sc_p = "gpu/driver/vmg_screen.c"
+          sc = open(sc_p).read()
+          old_sc1 = "    if ((d->mtl_format == 554 || d->mtl_format == 555) && !d->rotation) {\n"
+          new_sc1 = (
+              "    if ((d->mtl_format == 552 || d->mtl_format == 553 || d->mtl_format == 554 || d->mtl_format == 555) && !d->rotation) {\n"
+          )
+          assert sc.count(old_sc1) == 1, "vmg_screen.c xr import anchor not found!"
+          sc = sc.replace(old_sc1, new_sc1, 1)
+
+          old_sc2 = "bool vmg_texture_is_xr(const vmg_texture *t) { return t->mtl_format == 554 || t->mtl_format == 555; }\n"
+          new_sc2 = (
+              "bool vmg_texture_is_xr(const vmg_texture *t) {\n"
+              "    return t->mtl_format == 554 || t->mtl_format == 555 ||\n"
+              "           ((t->mtl_format == 552 || t->mtl_format == 553) && t->surface_copy);\n"
+              "}\n"
+          )
+          assert sc.count(old_sc2) == 1, "vmg_screen.c vmg_texture_is_xr anchor not found!"
+          sc = sc.replace(old_sc2, new_sc2, 1)
+
+          old_sc3 = "        out[c] = _mesa_float_to_half(t->mtl_format == 555 ? srgb_ext(v, true) : v);\n"
+          new_sc3 = "        out[c] = _mesa_float_to_half((t->mtl_format == 553 || t->mtl_format == 555) ? srgb_ext(v, true) : v);\n"
+          assert sc.count(old_sc3) == 1, "vmg_screen.c unpack srgb anchor not found!"
+          sc = sc.replace(old_sc3, new_sc3, 1)
+
+          old_sc4 = "        if (t->mtl_format == 555) v = srgb_ext(v, false);\n"
+          new_sc4 = "        if (t->mtl_format == 553 || t->mtl_format == 555) v = srgb_ext(v, false);\n"
+          assert sc.count(old_sc4) == 1, "vmg_screen.c pack srgb anchor not found!"
+          sc = sc.replace(old_sc4, new_sc4, 1)
+          open(sc_p, "w").write(sc)
+          print("Patched VMDevice.m and vmg_screen.c cleanly!")
+          PY
+
       - name: Build Mesa (host compilers) + iOS Panfrost + MappleMTLDriver.bundle
         run: |
           cd gpu
