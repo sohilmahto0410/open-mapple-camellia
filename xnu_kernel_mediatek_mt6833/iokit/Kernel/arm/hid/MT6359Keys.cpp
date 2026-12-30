@@ -147,10 +147,15 @@ bool
 MT6359Keys::writePMICGpu(uint16_t addr, uint16_t val)
 {
 	/* Hard allowlist: ONLY MT6359P GPU rails (buck_vproc1, ldo_vsram_md) and
-	 * big-cluster CPU rail (buck_vgpu11 ELR0 0x15b4, strictly clamped <= 675 mV = 0x2c)
-	 * verified from live.dtb and mt6359p/registers.h. */
+	 * big-cluster CPU rails (buck_vgpu11 ELR0 0x15b4 <= 775 mV = 0x3c,
+	 * ldo_vsram_others ELR 0x1b48 <= 775 mV = 0x2c) verified from live.dtb
+	 * and live Android DVFS tables. */
 	if (addr == 0x15b4u) {
-		if ((val & 0x7fu) > 0x2cu) {
+		if ((val & 0x7fu) > 0x3cu) { /* <= 775 mV (verified Android MT_CPU_DVFS_L OPP[0] 2203 MHz) */
+			return false;
+		}
+	} else if (addr == 0x1b48u) {
+		if ((val & 0x7fu) > 0x2cu) { /* <= 775 mV (ldo_vsram_others 500 + 6.25*sel) */
 			return false;
 		}
 	} else if (addr == 0x172eu) {

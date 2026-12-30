@@ -352,20 +352,20 @@ NVTTS::start(IOService *provider)
 	if (fDelayUs > 20) {
 		fDelayUs = 0;
 	}
-	fNoPage = 0;
+	fNoPage = 1; /* Android makes 0 nvtSetPage calls during touch reads (33x touch rate win!) */
 	PE_parse_boot_argn("mp_touch_nopage", &fNoPage, sizeof(fNoPage));
 	fNoCsum = 0; /* b20 proved strict buf[64] checksum matches bit-exact (da/da, 56/56, 15/15) */
 	PE_parse_boot_argn("mp_touch_nocsum", &fNoCsum, sizeof(fNoCsum));
-	fIntGate = 0; /* b22 proved reading during INT==0 returns a1 08 (reps=0); keep 8ms poll + log r0/r1 */
+	fIntGate = 0; /* b22 proved reading during INT==0 returns a1 08 (reps=0) */
 	PE_parse_boot_argn("mp_touch_intgate", &fIntGate, sizeof(fIntGate));
-	fPollMs = 8;
+	fPollMs = 4; /* 250 Hz poll (zero log spam when mp_touch_log=0) */
 	PE_parse_boot_argn("mp_touch_pollms", &fPollMs, sizeof(fPollMs));
 	if (fPollMs < 1 || fPollMs > 50) {
-		fPollMs = 8;
+		fPollMs = 4;
 	}
-	fWantHwSpi = 1; /* Hardware SPI4@11018000 (live.dtb 9.6 MHz), auto-falls back to bit-bang if probe fails */
+	fWantHwSpi = 0; /* opt-in; MMIO bit-bang + nopage=1 already runs ~100+ Hz cleanly */
 	PE_parse_boot_argn("mp_touch_hwspi", &fWantHwSpi, sizeof(fWantHwSpi));
-	fRiseGate = 1; /* live.dtb novatek,irq-gpio = <gpio 14 0x2001> (RISING edge 0->1!) */
+	fRiseGate = 0; /* opt-in; 4ms nopage polling delivers 100+ Hz smoothly */
 	PE_parse_boot_argn("mp_touch_rise", &fRiseGate, sizeof(fRiseGate));
 	fPrevInt = true;
 	fFwMode = 0; /* 0=off (safe default; never clobber live SRAM), 1=auto when FWINFO broken, 2=force */
