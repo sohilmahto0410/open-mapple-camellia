@@ -46,6 +46,26 @@
 #define NVT_STALE_MS        500
 #define NVT_POLL_MS         8
 #define NVT_DEFAULT_BUF     0x22D00u
+#define NVT_FW_PATH         "/private/var/root/nt36672c_tm_01_ts_fw.bin"
+#define NVT_FW_MAX_BYTES    (192u * 1024u)
+#define NVT_FW_CHUNK        4096u
+
+/* NT36672C / NT36675_memory_map Phase-2 host-download registers (verified from live DT) */
+#define NVT_SWRST_N8_ADDR       0x3F0FEu
+#define NVT_SPI_RD_FAST_ADDR    0x3F310u
+#define NVT_BOOT_RDY_ADDR       0x3F10Du
+#define NVT_ILM_DES_ADDR        0x3F128u
+#define NVT_DLM_DES_ADDR        0x3F12Cu
+#define NVT_ILM_LEN_ADDR        0x3F118u
+#define NVT_DLM_LEN_ADDR        0x3F130u
+#define NVT_G_ILM_CRC_ADDR      0x3F100u
+#define NVT_G_DLM_CRC_ADDR      0x3F104u
+#define NVT_R_ILM_CRC_ADDR      0x3F120u
+#define NVT_R_DLM_CRC_ADDR      0x3F124u
+#define NVT_BLD_CRC_EN_ADDR     0x3F30Eu
+#define NVT_BLD_ILM_DLM_CRC     0x3F133u
+
+extern "C" int mt6833_nvt_read_fw(const char *path, uint8_t *buf, uint32_t max_len, uint32_t *out_len);
 
 class NVTTS : public MappleHIDTouch {
 	OSDeclareDefaultStructors(NVTTS);
@@ -134,6 +154,30 @@ private:
 		nvtSetPage(addr, us);
 		nvtReadRaw((uint8_t)(addr & 0x7F), out, len, us);
 	}
+	void nvtWriteRaw(uint8_t cmd, const uint8_t *data, uint32_t len, uint32_t us = 0) {
+		gpioSet(fCS, false);
+		spiDelay(us);
+		spiXferByte((uint8_t)(cmd | 0x80u), us);
+		for (uint32_t i = 0; i < len; i++) {
+			spiXferByte(data[i], us);
+		}
+		spiDelay(us);
+		gpioSet(fCS, true);
+		IODelay(15);
+	}
+	void nvtWriteAddr(uint32_t addr, uint8_t val, uint32_t us = 0) {
+		nvtSetPage(addr, us);
+		nvtWriteRaw((uint8_t)(addr & 0x7F), &val, 1, us);
+	}
+	static uint32_t rdU32LE(const uint8_t *p) {
+		return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+	}
+	void nvtWriteSram(const uint8_t *src, uint32_t sram, uint32_t size);
+	void nvtSetBldCrcBank(uint32_t desAddr, uint32_t sram, uint32_t lenAddr, uint32_t size, uint32_t gCrcAddr, uint32_t crc);
+	void nvtLogBldHwCrc(uint32_t ilmCrc, uint32_t dlmCrc);
+	bool nvtCheckResetState(uint8_t minState, uint32_t maxTries);
+	bool nvtDownloadFW(const uint8_t *fw, uint32_t fwLen);
+	void tryLoadFirmware(void);
 	static uint8_t nvtCalcChecksum(const uint8_t *b) {
 		uint8_t s = 0;
 		for (int i = 0; i < 64; i++) {
@@ -158,6 +202,8 @@ private:
 	uint32_t                fEventBuf;
 	uint32_t                fPanelW, fPanelH;
 	uint32_t                fMode, fLog, fDelayUs, fNoPage;
+	uint32_t                fFwMode, fFwAttempts, fFwTicks;
+	bool                    fFwDone, fFwNeeded;
 	uint32_t                fDownMap;
 	uint32_t                fLastX[NVT_MAX_FINGERS];
 	uint32_t                fLastY[NVT_MAX_FINGERS];
@@ -193,6 +239,8 @@ NVTTS::start(IOService *provider)
 	}
 	fNoPage = 0;
 	PE_parse_boot_argn("mp_touch_nopage", &fNoPage, sizeof(fNoPage));
+	fFwMode = 1; /* 0=off, 1=auto when FWINFO broken, 2=force */
+	PE_parse_boot_argn("mp_touch_fw", &fFwMode, sizeof(fFwMode));
 
 	fMO = 13; fMI = 12; fCLK = 97; fCS = 98; fINT = 14;
 	fEventBuf = NVT_DEFAULT_BUF;
@@ -282,6 +330,11 @@ NVTTS::start(IOService *provider)
 	nvtSetPage(fEventBuf);
 	memcpy(fPrevHdr, p00, sizeof(fPrevHdr));
 	fPrevCsum = p00[64];
+	bool fwInfoOK = ((uint8_t)(p78[0] + p78[1]) == 0xFFu) && p60[0] >= 0xA1u && p60[0] <= 0xAFu;
+	fFwNeeded = (fFwMode == 2u) || (fFwMode == 1u && !fwInfoOK);
+	fFwDone = !fFwNeeded;
+	fFwAttempts = 0;
+	fFwTicks = 0;
 
 	IOLog("NVT: live mode=%u buf=0x%x d=%u nopg=%u pins(mo=%u mi=%u clk=%u cs=%u int=%u) int=%d\n",
 	    fMode, fEventBuf, fDelayUs, fNoPage, fMO, fMI, fCLK, fCS, fINT, gpioGet(fINT) ? 1 : 0);
@@ -333,12 +386,212 @@ NVTTS::timerFired(OSObject *owner, IOTimerEventSource *)
 		return;
 	}
 	if (self->fMode == 2) {
+		if (!self->fFwDone && (++self->fFwTicks % 250u) == 0u) {
+			self->tryLoadFirmware();
+		}
 		/* INT is a short pulse and may return high before the sample: poll unconditionally. */
 		self->readReport();
 		self->fTimer->setTimeoutMS(NVT_POLL_MS);
 	} else if (self->fDownMap) {
 		self->liftAll(" (timeout)");
 	}
+}
+
+void
+NVTTS::nvtWriteSram(const uint8_t *src, uint32_t sram, uint32_t size)
+{
+	uint32_t off = 0;
+	while (off < size) {
+		uint32_t chunk = size - off;
+		if (chunk > NVT_FW_CHUNK) {
+			chunk = NVT_FW_CHUNK;
+		}
+		nvtSetPage(sram + off, 1);
+		nvtWriteRaw((uint8_t)((sram + off) & 0x7Fu), src + off, chunk, 1);
+		off += chunk;
+	}
+}
+
+void
+NVTTS::nvtSetBldCrcBank(uint32_t desAddr, uint32_t sram, uint32_t lenAddr, uint32_t size, uint32_t gCrcAddr, uint32_t crc)
+{
+	uint8_t b3[3] = { (uint8_t)(sram & 0xFFu), (uint8_t)((sram >> 8) & 0xFFu), (uint8_t)((sram >> 16) & 0xFFu) };
+	nvtSetPage(desAddr, 1);
+	nvtWriteRaw((uint8_t)(desAddr & 0x7Fu), b3, 3, 1);
+	uint8_t l3[3] = { (uint8_t)(size & 0xFFu), (uint8_t)((size >> 8) & 0xFFu), (uint8_t)((size >> 16) & 0x01u) };
+	nvtWriteRaw((uint8_t)(lenAddr & 0x7Fu), l3, 3, 1);
+	uint8_t c4[4] = {
+		(uint8_t)(crc & 0xFFu), (uint8_t)((crc >> 8) & 0xFFu),
+		(uint8_t)((crc >> 16) & 0xFFu), (uint8_t)((crc >> 24) & 0xFFu)
+	};
+	nvtWriteRaw((uint8_t)(gCrcAddr & 0x7Fu), c4, 4, 1);
+}
+
+void
+NVTTS::nvtLogBldHwCrc(uint32_t ilmCrc, uint32_t dlmCrc)
+{
+	uint8_t st = 0, gb[4] = { 0 }, rb[4] = { 0 };
+	nvtRead(NVT_BLD_ILM_DLM_CRC, &st, 1, 1);
+	nvtRead(NVT_G_ILM_CRC_ADDR, gb, 4, 1);
+	nvtRead(NVT_R_ILM_CRC_ADDR, rb, 4, 1);
+	uint32_t ig = rdU32LE(gb), ir = rdU32LE(rb);
+	nvtRead(NVT_G_DLM_CRC_ADDR, gb, 4, 1);
+	nvtRead(NVT_R_DLM_CRC_ADDR, rb, 4, 1);
+	uint32_t dg = rdU32LE(gb), dr = rdU32LE(rb);
+	IOLog("NVT: fw crc done=%u ilm_f=%u dlm_f=%u ilm=%08x/%08x/%08x dlm=%08x/%08x/%08x\n",
+	    (st >> 2) & 1u, st & 1u, (st >> 1) & 1u, ilmCrc, ig, ir, dlmCrc, dg, dr);
+}
+
+bool
+NVTTS::nvtCheckResetState(uint8_t minState, uint32_t maxTries)
+{
+	uint8_t b[6] = { 0 };
+	for (uint32_t i = 0; i < maxTries; i++) {
+		nvtRead(fEventBuf | 0x60u, b, sizeof(b), 1);
+		if (b[0] >= minState && b[0] <= 0xAFu) {
+			IOLog("NVT: fw rst ok state=0x%02x (%02x %02x %02x %02x %02x) try=%u\n",
+			    b[0], b[1], b[2], b[3], b[4], b[5], i);
+			return true;
+		}
+		IOSleep(10);
+	}
+	IOLog("NVT: fw rst timeout last=%02x %02x %02x %02x %02x %02x\n",
+	    b[0], b[1], b[2], b[3], b[4], b[5]);
+	return false;
+}
+
+bool
+NVTTS::nvtDownloadFW(const uint8_t *fw, uint32_t fwLen)
+{
+	if (fwLen < 0x100u) {
+		IOLog("NVT: fw too small (%u)\n", fwLen);
+		return false;
+	}
+	struct Part { uint32_t bin, sram, size, crc; };
+	Part parts[24];
+	uint32_t nparts = 0;
+
+	/* [0] ILM, [1] DLM */
+	uint32_t end = rdU32LE(fw + 0);
+	uint32_t infoNum = (end > 0x30u) ? ((end - 0x30u) / 0x10u) : 0u;
+	uint32_t ovlyInfo = (fw[0x28] & 0x10u) >> 4;
+	uint32_t ovlyNum = ovlyInfo ? (fw[0x28] & 0x0Fu) : 0u;
+	if (2u + infoNum + ovlyNum > 24u) {
+		IOLog("NVT: fw too many parts (info=%u ovly=%u)\n", infoNum, ovlyNum);
+		return false;
+	}
+	parts[nparts++] = { rdU32LE(fw + 0), rdU32LE(fw + 4), rdU32LE(fw + 8), rdU32LE(fw + 0x18) };
+	parts[nparts++] = { rdU32LE(fw + 12), rdU32LE(fw + 16), rdU32LE(fw + 20), rdU32LE(fw + 0x1C) };
+	for (uint32_t i = 0; i < infoNum; i++) {
+		uint32_t pos = 0x30u + 0x10u * i;
+		if (pos + 16u > fwLen) {
+			return false;
+		}
+		parts[nparts++] = { rdU32LE(fw + pos + 8), rdU32LE(fw + pos), rdU32LE(fw + pos + 4), rdU32LE(fw + pos + 12) };
+	}
+	uint32_t dlmBin = parts[1].bin;
+	for (uint32_t i = 0; i < ovlyNum; i++) {
+		uint32_t pos = dlmBin + 0x10u * i;
+		if (pos + 16u > fwLen) {
+			return false;
+		}
+		parts[nparts++] = { rdU32LE(fw + pos + 8), rdU32LE(fw + pos), rdU32LE(fw + pos + 4), rdU32LE(fw + pos + 12) };
+	}
+
+	IOLog("NVT: fw dl start len=%u parts=%u ilm=0x%x+0x%x dlm=0x%x+0x%x\n",
+	    fwLen, nparts, parts[0].sram, parts[0].size, parts[1].sram, parts[1].size);
+
+	for (uint32_t attempt = 0; attempt < 3; attempt++) {
+		/* nvt_bootloader_reset() */
+		nvtWriteAddr(NVT_SWRST_N8_ADDR, 0x69u, 1);
+		IOSleep(5);
+		nvtWriteAddr(NVT_SPI_RD_FAST_ADDR, 0x00u, 1);
+
+		/* Write all non-zero partitions (size + 1 bytes each, per nt36xxx_fw_update.c). */
+		bool bad = false;
+		for (uint32_t i = 0; i < nparts; i++) {
+			if (parts[i].size == 0) {
+				continue;
+			}
+			uint32_t txLen = parts[i].size + 1u;
+			if (parts[i].bin + txLen > fwLen) {
+				IOLog("NVT: fw part %u OOB (0x%x+%u > %u)\n", i, parts[i].bin, txLen, fwLen);
+				bad = true;
+				break;
+			}
+			nvtWriteSram(fw + parts[i].bin, parts[i].sram, txLen);
+		}
+		if (bad) {
+			return false;
+		}
+
+		/* nvt_set_bld_hw_crc() */
+		nvtSetBldCrcBank(NVT_ILM_DES_ADDR, parts[0].sram, NVT_ILM_LEN_ADDR, parts[0].size, NVT_G_ILM_CRC_ADDR, parts[0].crc);
+		nvtSetBldCrcBank(NVT_DLM_DES_ADDR, parts[1].sram, NVT_DLM_LEN_ADDR, parts[1].size, NVT_G_DLM_CRC_ADDR, parts[1].crc);
+
+		/* nvt_bld_crc_enable() */
+		uint8_t en = 0;
+		nvtRead(NVT_BLD_CRC_EN_ADDR, &en, 1, 1);
+		nvtWriteAddr(NVT_BLD_CRC_EN_ADDR, (uint8_t)(en | 0x80u), 1);
+
+		/* nvt_fw_crc_enable() */
+		nvtSetPage(fEventBuf, 1);
+		uint8_t z = 0x00u, ae = 0xAEu;
+		nvtWriteRaw(0x60u, &z, 1, 1);
+		nvtWriteRaw(0x50u, &ae, 1, 1);
+
+		/* nvt_boot_ready() */
+		nvtWriteAddr(NVT_BOOT_RDY_ADDR, 0x01u, 1);
+		IOSleep(5);
+
+		if (nvtCheckResetState(0xA0u, 25)) {
+			nvtLogBldHwCrc(parts[0].crc, parts[1].crc);
+			(void)nvtCheckResetState(0xA1u, 50);
+			uint8_t fwinfo[12] = { 0 }, pid[3] = { 0 }, p00[8] = { 0 };
+			nvtRead(fEventBuf | 0x78u, fwinfo, sizeof(fwinfo), 1);
+			nvtRead(fEventBuf | 0x9Au, pid, sizeof(pid), 1);
+			nvtRead(fEventBuf, p00, sizeof(p00), 1);
+			IOLog("NVT: fw live p78=%02x %02x %02x %02x %02x %02x %02x %02x p9a=%02x %02x p00=%02x %02x %02x %02x %02x %02x\n",
+			    fwinfo[0], fwinfo[1], fwinfo[2], fwinfo[3], fwinfo[4], fwinfo[5], fwinfo[6], fwinfo[7],
+			    pid[0], pid[1], p00[0], p00[1], p00[2], p00[3], p00[4], p00[5]);
+			nvtSetPage(fEventBuf, 1);
+			return true;
+		}
+		nvtLogBldHwCrc(parts[0].crc, parts[1].crc);
+		IOLog("NVT: fw dl attempt %u failed\n", attempt + 1);
+	}
+	return false;
+}
+
+void
+NVTTS::tryLoadFirmware(void)
+{
+	if (fFwAttempts >= 10u) {
+		fFwDone = true;
+		return;
+	}
+	fFwAttempts++;
+	uint8_t *fwBuf = (uint8_t *)IOMalloc(NVT_FW_MAX_BYTES);
+	if (!fwBuf) {
+		IOLog("NVT: fw IOMalloc failed\n");
+		fFwDone = true;
+		return;
+	}
+	uint32_t fwLen = 0;
+	int err = mt6833_nvt_read_fw(NVT_FW_PATH, fwBuf, NVT_FW_MAX_BYTES, &fwLen);
+	if (err != 0) {
+		IOFree(fwBuf, NVT_FW_MAX_BYTES);
+		if (fFwAttempts == 1 || fFwAttempts == 5 || fFwAttempts == 10) {
+			IOLog("NVT: fw read %s err=%d try=%u\n", NVT_FW_PATH, err, fFwAttempts);
+		}
+		return;
+	}
+	bool ok = nvtDownloadFW(fwBuf, fwLen);
+	IOFree(fwBuf, NVT_FW_MAX_BYTES);
+	fFwDone = true;
+	fChangeLogs = 0;
+	fBadLogs = 0;
+	IOLog("NVT: fw download %s\n", ok ? "SUCCESS" : "FAILED");
 }
 
 void

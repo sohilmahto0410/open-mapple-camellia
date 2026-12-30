@@ -1,2 +1,3 @@
-# MT6833 (camellia) RAM-only USB block-streaming root device (usbroot0)
+# MT6833 (camellia) RAM-only USB block-streaming root device (usbroot0) + NVT FW reader
 bsd/dev/mapple_usbroot.c			standard
+bsd/dev/mt6833_nvt_fw.c				standard
