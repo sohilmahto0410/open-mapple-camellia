@@ -42,7 +42,7 @@
 #define GPIO_MODE           0x300u   /* 4 bits per pin, 8 pins per 0x10 stride */
 
 #define NVT_MAX_FINGERS     10
-#define NVT_POINT_BYTES     65
+#define NVT_POINT_BYTES     66
 #define NVT_STALE_MS        500
 #define NVT_POLL_MS         8
 #define NVT_DEFAULT_BUF     0x22D00u
@@ -116,14 +116,15 @@ private:
 	}
 	uint8_t spiXferByte(uint8_t tx, uint32_t us = 0) {
 		uint8_t rx = 0;
+		bool fast = (us == 0 && fDelayUs == 0);
 		for (int i = 7; i >= 0; i--) {
 			gpioSet(fMO, (tx >> i) & 1);
-			spiDelay(us);
+			if (fast) { (void)gpioGet(fMI); } else { spiDelay(us); }
 			gpioSet(fCLK, true);
-			spiDelay(us);
+			if (fast) { (void)gpioGet(fMI); } else { spiDelay(us); }
 			rx = (uint8_t)((rx << 1) | (gpioGet(fMI) ? 1 : 0));
 			gpioSet(fCLK, false);
-			spiDelay(us);
+			if (fast) { (void)gpioGet(fMI); } else { spiDelay(us); }
 		}
 		return rx;
 	}
@@ -210,14 +211,14 @@ private:
 	uint32_t                fMO, fMI, fCLK, fCS, fINT;
 	uint32_t                fEventBuf;
 	uint32_t                fPanelW, fPanelH;
-	uint32_t                fMode, fLog, fDelayUs, fNoPage;
+	uint32_t                fMode, fLog, fDelayUs, fNoPage, fNoCsum;
 	uint32_t                fFwMode, fFwAttempts, fFwTicks;
 	bool                    fFwDone, fFwNeeded;
 	uint32_t                fDownMap;
 	uint32_t                fLastX[NVT_MAX_FINGERS];
 	uint32_t                fLastY[NVT_MAX_FINGERS];
 	uint32_t                fReports, fBadLogs, fIdleStreak;
-	uint32_t                fIntLowCnt, fChangeLogs;
+	uint32_t                fIntLowCnt, fChangeLogs, fDumpLogs;
 	uint8_t                 fPrevHdr[6];
 	uint8_t                 fPrevCsum;
 };
@@ -241,13 +242,15 @@ NVTTS::start(IOService *provider)
 	}
 	fLog = 0;
 	PE_parse_boot_argn("mp_touch_log", &fLog, sizeof(fLog));
-	fDelayUs = 2;
+	fDelayUs = 0; /* 0 = MMIO-paced (~1 MHz, 8x faster read, avoids mid-report tearing) */
 	PE_parse_boot_argn("mp_touch_delay", &fDelayUs, sizeof(fDelayUs));
-	if (fDelayUs == 0 || fDelayUs > 20) {
-		fDelayUs = 2;
+	if (fDelayUs > 20) {
+		fDelayUs = 0;
 	}
 	fNoPage = 0;
 	PE_parse_boot_argn("mp_touch_nopage", &fNoPage, sizeof(fNoPage));
+	fNoCsum = 1; /* fallback for NT36672C single-finger frames when buf[64] is wrapped */
+	PE_parse_boot_argn("mp_touch_nocsum", &fNoCsum, sizeof(fNoCsum));
 	fFwMode = 0; /* 0=off (safe default; never clobber live SRAM), 1=auto when FWINFO broken, 2=force */
 	PE_parse_boot_argn("mp_touch_fw", &fFwMode, sizeof(fFwMode));
 
@@ -723,8 +726,33 @@ NVTTS::parseReport(const uint8_t *buf, uint32_t *xs, uint32_t *ys)
 			break;
 		}
 	}
-	if (!anyNonZero || !nvtChecksumOK(buf)) {
+	if (!anyNonZero) {
 		return 0xFFFFFFFFu;
+	}
+	bool csumOK = nvtChecksumOK(buf);
+	if (!csumOK) {
+		if (!fNoCsum) {
+			return 0xFFFFFFFFu;
+		}
+		/* Strict fallback observed on b19: real single-finger NT36672C frames start
+		 * with valid id/state (rawId 1..10, st 1..2), in-bounds X/Y, and empty slots
+		 * filled with 0xFF (buf[6..11] == 0xFF). Rejects idle a1 08 cc 8a 16 cc and all-FF. */
+		uint8_t b0 = buf[0];
+		uint8_t rawId = b0 >> 3;
+		uint8_t st = b0 & 0x07u;
+		if (rawId == 0 || rawId > NVT_MAX_FINGERS || (st != 1 && st != 2)) {
+			return 0xFFFFFFFFu;
+		}
+		bool emptyRest = true;
+		for (uint32_t k = 6; k < 12; k++) {
+			if (buf[k] != 0xFFu) {
+				emptyRest = false;
+				break;
+			}
+		}
+		if (!emptyRest) {
+			return 0xFFFFFFFFu;
+		}
 	}
 	uint32_t seen = 0;
 	for (uint32_t i = 0; i < NVT_MAX_FINGERS; i++) {
@@ -749,6 +777,9 @@ NVTTS::parseReport(const uint8_t *buf, uint32_t *xs, uint32_t *ys)
 			ys[f] = y;
 			seen |= (1u << f);
 		}
+	}
+	if (!csumOK && seen == 0) {
+		return 0xFFFFFFFFu;
 	}
 	return seen;
 }
@@ -778,6 +809,14 @@ NVTTS::readReport(void)
 		    buf[6], buf[7], buf[8], buf[9], buf[10], buf[11],
 		    buf[64], calc);
 	}
+	if (fLog && fDumpLogs < 4 && buf[0] != 0xA1u && buf[0] != 0xFFu) {
+		fDumpLogs++;
+		IOLog("NVT: dmp%u a=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x tail=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x c=%02x/%02x\n",
+		    fDumpLogs,
+		    buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9], buf[10], buf[11],
+		    buf[54], buf[55], buf[56], buf[57], buf[58], buf[59], buf[60], buf[61], buf[62], buf[63], buf[64], buf[65],
+		    buf[64], calc);
+	}
 	static uint32_t sTicks = 0;
 	if (fLog && (sTicks++ % 250u) == 0u) {
 		IOLog("NVT: hb int=%d lo=%u hdr=%02x %02x %02x %02x %02x %02x %02x %02x c=%02x/%02x down=%x reps=%u\n",
@@ -792,7 +831,7 @@ NVTTS::readReport(void)
 			IOLog("NVT: bad/csum hdr %02x %02x %02x %02x c=%02x/%02x\n",
 			    buf[0], buf[1], buf[2], buf[3], buf[64], calc);
 		}
-		if (fDownMap != 0 && ++fIdleStreak >= 5) {
+		if (fDownMap != 0 && ++fIdleStreak >= 3) {
 			liftAll(" (bad streak)");
 			fIdleStreak = 0;
 		}
