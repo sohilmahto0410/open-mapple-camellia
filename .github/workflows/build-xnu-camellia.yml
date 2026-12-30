@@ -746,7 +746,7 @@ jobs:
                   "\t\treturn false;\n"
                   "\t}\n"
                   "\tIODelay(300); /* enable-ramp-delay = 240 us */\n"
-                  "\tif (mt6359_write_pmic_gpu(MT6359_VPROC1_ELR0, (uint16_t)((p_elr & ~0x7fu) | 0x1cu)) != 0 ||\n"
+                  "\tif (mt6359_write_pmic_gpu(MT6359_VPROC1_ELR0, (uint16_t)((p_elr & ~0x7fu) | 0x26u)) != 0 ||\n"
                   "\t    mt6359_write_pmic_gpu(MT6359_VPROC1_EN, (uint16_t)(p_con | 1u)) != 0) {\n"
                   "\t\treturn false;\n"
                   "\t}\n"

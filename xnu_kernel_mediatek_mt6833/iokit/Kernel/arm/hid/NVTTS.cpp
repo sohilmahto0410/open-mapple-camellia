@@ -34,6 +34,30 @@
 
 #define GPIO_PA             0x10005000ULL
 #define GPIO_SPAN           0x1000ULL
+#define SPI4_PA             0x11018000ULL
+#define SPI4_SPAN           0x1000ULL
+#define INFRA_PA            0x10001000ULL
+#define INFRA_SPAN          0x1000ULL
+#define INFRA_SW_CG_2_CLR   0x0A8u
+#define INFRA_SW_CG_2_STA   0x0ACu
+#define CLK_IFRAO_SPI4_BIT  (1u << 9)
+
+#define SPI_CFG0            0x00u
+#define SPI_CFG1            0x04u
+#define SPI_TX_DATA         0x10u
+#define SPI_RX_DATA         0x14u
+#define SPI_CMD             0x18u
+#define SPI_STATUS0         0x1Cu
+#define SPI_PAD_SEL         0x24u
+#define SPI_CFG2            0x28u
+#define SPI_CMD_ACT         (1u << 0)
+#define SPI_CMD_RST         (1u << 2)
+#define SPI_CMD_SAMPLE_SEL  (1u << 6)
+#define SPI_CMD_TXMSBF      (1u << 12)
+#define SPI_CMD_RXMSBF      (1u << 13)
+#define SPI_STATUS0_DONE    (1u << 0)
+#define SPI_FIFO_BYTES      32u
+#define SPI_TICKS           6u /* 109.2 MHz / 12 = 9.1 MHz (<= 9.6 MHz DT max), 26 MHz / 12 = 2.17 MHz */
 #define GPIO_DIR_SET        0x004u
 #define GPIO_DIR_CLR        0x008u
 #define GPIO_DOUT_SET       0x104u
@@ -84,12 +108,74 @@ private:
 	static void interruptOccurred(OSObject *owner, IOInterruptEventSource *src, int count);
 	static void timerFired(OSObject *owner, IOTimerEventSource *src);
 
-	inline void gpioMode0(uint32_t pin) {
+	inline void gpioSetMode(uint32_t pin, uint32_t func) {
 		uint32_t off = GPIO_MODE + (pin / 8u) * 0x10u;
 		uint32_t sh  = (pin % 8u) * 4u;
 		volatile uint32_t *r = (volatile uint32_t *)(fGPIO + off);
-		*r = (*r & ~(0xFu << sh));
+		*r = (*r & ~(0xFu << sh)) | ((func & 0xFu) << sh);
 	}
+	inline void gpioMode0(uint32_t pin) {
+		gpioSetMode(pin, 0u);
+	}
+	inline uint32_t spiRd(uint32_t off) { return *(volatile uint32_t *)(fSPI + off); }
+	inline void spiWr(uint32_t off, uint32_t v) { *(volatile uint32_t *)(fSPI + off) = v; }
+	bool hwSpiXferChunk(const uint8_t *tx, uint8_t *rx, uint32_t len) {
+		if (len == 0 || len > SPI_FIFO_BYTES) {
+			return false;
+		}
+		uint32_t words = (len + 3u) / 4u;
+		spiWr(SPI_CMD, SPI_CMD_RST);
+		spiWr(SPI_CMD, 0);
+		spiWr(SPI_CFG2, ((SPI_TICKS - 1u) << 0) | ((SPI_TICKS - 1u) << 16));
+		spiWr(SPI_CFG0, ((SPI_TICKS - 1u) << 0) | ((SPI_TICKS - 1u) << 16));
+		spiWr(SPI_PAD_SEL, fSpiPad);
+		uint32_t cmd = SPI_CMD_TXMSBF | SPI_CMD_RXMSBF | (fSpiSmp ? SPI_CMD_SAMPLE_SEL : 0u);
+		spiWr(SPI_CMD, cmd);
+		spiWr(SPI_CFG1, ((len - 1u) << 16) | ((SPI_TICKS - 1u) << 0));
+		for (uint32_t w = 0; w < words; w++) {
+			uint32_t v = 0;
+			for (uint32_t b = 0; b < 4u; b++) {
+				uint32_t i = w * 4u + b;
+				v |= (uint32_t)((tx && i < len) ? tx[i] : 0x00u) << (8u * b);
+			}
+			spiWr(SPI_TX_DATA, v);
+		}
+		spiWr(SPI_CMD, cmd | SPI_CMD_ACT);
+		uint32_t spin = 0;
+		for (; spin < 200000u; spin++) {
+			if (spiRd(SPI_STATUS0) & SPI_STATUS0_DONE) {
+				break;
+			}
+		}
+		if (spin >= 200000u) {
+			return false;
+		}
+		for (uint32_t w = 0; w < words; w++) {
+			uint32_t v = spiRd(SPI_RX_DATA);
+			for (uint32_t b = 0; b < 4u; b++) {
+				uint32_t i = w * 4u + b;
+				if (rx && i < len) {
+					rx[i] = (uint8_t)(v >> (8u * b));
+				}
+			}
+		}
+		return true;
+	}
+	bool hwSpiXfer(const uint8_t *tx, uint8_t *rx, uint32_t len) {
+		uint32_t off = 0;
+		while (off < len) {
+			uint32_t chunk = len - off;
+			if (chunk > SPI_FIFO_BYTES) {
+				chunk = SPI_FIFO_BYTES;
+			}
+			if (!hwSpiXferChunk(tx ? (tx + off) : NULL, rx ? (rx + off) : NULL, chunk)) {
+				return false;
+			}
+			off += chunk;
+		}
+		return true;
+	}
+	bool tryHwSpi4(void);
 	inline void gpioOut(uint32_t pin, bool high) {
 		uint32_t bank = (pin / 32u) * 0x10u;
 		uint32_t bit  = 1u << (pin % 32u);
@@ -131,23 +217,38 @@ private:
 	void nvtSetPage(uint32_t addr, uint32_t us = 0) {
 		uint8_t cmd[3] = { 0xFF, (uint8_t)((addr >> 15) & 0xFF), (uint8_t)((addr >> 7) & 0xFF) };
 		gpioSet(fCS, false);
-		spiDelay(us);
-		for (int i = 0; i < 3; i++) {
-			spiXferByte(cmd[i], us);
+		if (fHwSpi && us == 0) {
+			hwSpiXfer(cmd, NULL, 3);
+		} else {
+			spiDelay(us);
+			for (int i = 0; i < 3; i++) {
+				spiXferByte(cmd[i], us);
+			}
+			spiDelay(us);
 		}
-		spiDelay(us);
 		gpioSet(fCS, true);
 		IODelay(15);
 	}
 	void nvtReadRaw(uint8_t cmd, uint8_t *out, uint32_t len, uint32_t us = 0) {
 		gpioSet(fCS, false);
-		spiDelay(us);
-		spiXferByte((uint8_t)(cmd & 0x7F), us);
-		spiXferByte(0x00, us); /* Novatek SPI read dummy byte */
-		for (uint32_t i = 0; i < len; i++) {
-			out[i] = spiXferByte(0x00, us);
+		if (fHwSpi && us == 0 && len <= 68u) {
+			uint8_t tx[70], rx[70];
+			memset(tx, 0, len + 2u);
+			tx[0] = (uint8_t)(cmd & 0x7Fu);
+			if (hwSpiXfer(tx, rx, len + 2u)) {
+				memcpy(out, rx + 2u, len);
+			} else {
+				memset(out, 0xFF, len);
+			}
+		} else {
+			spiDelay(us);
+			spiXferByte((uint8_t)(cmd & 0x7F), us);
+			spiXferByte(0x00, us); /* Novatek SPI read dummy byte */
+			for (uint32_t i = 0; i < len; i++) {
+				out[i] = spiXferByte(0x00, us);
+			}
+			spiDelay(us);
 		}
-		spiDelay(us);
 		gpioSet(fCS, true);
 		IODelay(15);
 	}
@@ -205,9 +306,11 @@ private:
 	IOWorkLoop             *fWorkLoop;
 	IOInterruptEventSource *fInterrupt;
 	IOTimerEventSource     *fTimer;
-	IOMemoryDescriptor     *fGPIODesc;
-	IOMemoryMap            *fGPIOMap;
-	vm_offset_t             fGPIO;
+	IOMemoryDescriptor     *fGPIODesc, *fSPIDesc, *fInfraDesc;
+	IOMemoryMap            *fGPIOMap, *fSPIMap, *fInfraMap;
+	vm_offset_t             fGPIO, fSPI, fInfra;
+	bool                    fHwSpi, fPrevInt;
+	uint32_t                fSpiPad, fSpiSmp, fWantHwSpi, fRiseGate;
 	uint32_t                fMO, fMI, fCLK, fCS, fINT;
 	uint32_t                fEventBuf;
 	uint32_t                fPanelW, fPanelH;
@@ -219,7 +322,7 @@ private:
 	uint32_t                fLastY[NVT_MAX_FINGERS];
 	uint32_t                fReports, fBadLogs, fIdleStreak;
 	uint64_t                fLastGoodAt, fLastReadAt;
-	uint32_t                fIntLowCnt, fChangeLogs, fDumpLogs, fHbTicks;
+	uint32_t                fIntLowCnt, fChangeLogs, fDumpLogs, fHbTicks, fRiseCnt;
 	uint32_t                fOkInt0, fOkInt1;
 	uint8_t                 fPrevHdr[6];
 	uint8_t                 fPrevCsum;
@@ -257,9 +360,14 @@ NVTTS::start(IOService *provider)
 	PE_parse_boot_argn("mp_touch_intgate", &fIntGate, sizeof(fIntGate));
 	fPollMs = 8;
 	PE_parse_boot_argn("mp_touch_pollms", &fPollMs, sizeof(fPollMs));
-	if (fPollMs < 2 || fPollMs > 50) {
+	if (fPollMs < 1 || fPollMs > 50) {
 		fPollMs = 8;
 	}
+	fWantHwSpi = 1; /* Hardware SPI4@11018000 (live.dtb 9.6 MHz), auto-falls back to bit-bang if probe fails */
+	PE_parse_boot_argn("mp_touch_hwspi", &fWantHwSpi, sizeof(fWantHwSpi));
+	fRiseGate = 1; /* live.dtb novatek,irq-gpio = <gpio 14 0x2001> (RISING edge 0->1!) */
+	PE_parse_boot_argn("mp_touch_rise", &fRiseGate, sizeof(fRiseGate));
+	fPrevInt = true;
 	fFwMode = 0; /* 0=off (safe default; never clobber live SRAM), 1=auto when FWINFO broken, 2=force */
 	PE_parse_boot_argn("mp_touch_fw", &fFwMode, sizeof(fFwMode));
 
@@ -411,6 +519,10 @@ NVTTS::start(IOService *provider)
 
 	/* Leave page on EVENT_BUF_ADDR for fast/no-page reads. */
 	nvtSetPage(fEventBuf);
+	if (fWantHwSpi) {
+		tryHwSpi4();
+	}
+	fPrevInt = gpioGet(fINT);
 	memcpy(fPrevHdr, p00, sizeof(fPrevHdr));
 	fPrevCsum = p00[64];
 	bool fwInfoOK = ((uint8_t)(p78[0] + p78[1]) == 0xFFu) && p60[0] >= 0xA1u && p60[0] <= 0xAFu;
@@ -435,7 +547,7 @@ NVTTS::start(IOService *provider)
 	    p21c[0], p21c[1], p21c[2], p21c[3], p21c[4], p21c[5]);
 
 	if (fMode == 2) {
-		fTimer->setTimeoutMS(NVT_POLL_MS);
+		fTimer->setTimeoutMS(fRiseGate ? 1u : fPollMs);
 	}
 	registerService();
 	return true;
@@ -446,6 +558,10 @@ NVTTS::free(void)
 {
 	OSSafeReleaseNULL(fInterrupt);
 	OSSafeReleaseNULL(fTimer);
+	OSSafeReleaseNULL(fSPIMap);
+	OSSafeReleaseNULL(fSPIDesc);
+	OSSafeReleaseNULL(fInfraMap);
+	OSSafeReleaseNULL(fInfraDesc);
 	OSSafeReleaseNULL(fGPIOMap);
 	OSSafeReleaseNULL(fGPIODesc);
 	OSSafeReleaseNULL(fWorkLoop);
@@ -472,7 +588,42 @@ NVTTS::timerFired(OSObject *owner, IOTimerEventSource *)
 		if (!self->fFwDone && (++self->fFwTicks % 500u) == 0u) {
 			self->tryLoadFirmware();
 		}
-		if (self->fIntGate) {
+		if (self->fRiseGate) {
+			/* Exact match to live.dtb novatek,irq-gpio = <gpio 14 0x2001> (RISING edge 0->1!). */
+			bool intNow = self->gpioGet(self->fINT);
+			uint64_t now = mach_absolute_time();
+			if (!intNow) {
+				self->fIntLowCnt++;
+			}
+			bool rising = (!self->fPrevInt && intNow);
+			self->fPrevInt = intNow;
+			if (rising) {
+				self->fRiseCnt++;
+				self->fLastReadAt = now;
+				self->readReport();
+			} else if (self->fDownMap != 0 && self->fLastGoodAt != 0) {
+				uint64_t sinceGoodNs = 0, sinceReadNs = 0;
+				absolutetime_to_nanoseconds(now - self->fLastGoodAt, &sinceGoodNs);
+				if (self->fLastReadAt != 0) {
+					absolutetime_to_nanoseconds(now - self->fLastReadAt, &sinceReadNs);
+				}
+				if (sinceGoodNs / NSEC_PER_MSEC >= NVT_STALE_MS) {
+					self->liftAll(" (stale)");
+				} else if (intNow && sinceReadNs / NSEC_PER_MSEC >= 8u) {
+					self->fLastReadAt = now;
+					self->readReport();
+				}
+			}
+			if (self->fLog && (++self->fHbTicks % 1000u) == 0u) {
+				IOLog("NVT: hb int=%d lo=%u rise=%u hw=%d pad=%u/%u down=%x reps=%u r0=%u r1=%u\n",
+				    intNow ? 1 : 0, self->fIntLowCnt, self->fRiseCnt,
+				    self->fHwSpi ? 1 : 0, self->fSpiPad, self->fSpiSmp,
+				    self->fDownMap, self->fReports, self->fOkInt0, self->fOkInt1);
+				self->fIntLowCnt = 0;
+				self->fRiseCnt = 0;
+			}
+			self->fTimer->setTimeoutMS(1u);
+		} else if (self->fIntGate) {
 			bool intLow = !self->gpioGet(self->fINT);
 			uint64_t now = mach_absolute_time();
 			if (intLow) {
@@ -504,6 +655,66 @@ NVTTS::timerFired(OSObject *owner, IOTimerEventSource *)
 	} else if (self->fDownMap) {
 		self->liftAll(" (timeout)");
 	}
+}
+
+bool
+NVTTS::tryHwSpi4(void)
+{
+	fSPIDesc = IOMemoryDescriptor::withPhysicalAddress(SPI4_PA, SPI4_SPAN, kIODirectionInOut);
+	fSPIMap = fSPIDesc ? fSPIDesc->map(kIOMapInhibitCache) : NULL;
+	fInfraDesc = IOMemoryDescriptor::withPhysicalAddress(INFRA_PA, INFRA_SPAN, kIODirectionInOut);
+	fInfraMap = fInfraDesc ? fInfraDesc->map(kIOMapInhibitCache) : NULL;
+	if (!fSPIMap || !fInfraMap) {
+		IOLog("NVT: hwspi4 map failed (spi=%p infra=%p)\n", fSPIMap, fInfraMap);
+		return false;
+	}
+	fSPI = (vm_offset_t)fSPIMap->getVirtualAddress();
+	fInfra = (vm_offset_t)fInfraMap->getVirtualAddress();
+
+	uint32_t cgPre = *(volatile uint32_t *)(fInfra + INFRA_SW_CG_2_STA);
+	*(volatile uint32_t *)(fInfra + INFRA_SW_CG_2_CLR) = CLK_IFRAO_SPI4_BIT;
+	IODelay(20);
+	uint32_t cgPost = *(volatile uint32_t *)(fInfra + INFRA_SW_CG_2_STA);
+
+	/* Route MI(12)/MO(13)/CLK(97) to FUNC=2 (SPI4); keep CS(98) as GPIO for seamless 67B transfers. */
+	gpioSetMode(fMI, 2u);
+	gpioSetMode(fMO, 2u);
+	gpioSetMode(fCLK, 2u);
+	gpioOut(fCS, true);
+	fHwSpi = true;
+
+	for (uint32_t pad = 0; pad < 2u; pad++) {
+		for (uint32_t smp = 0; smp < 2u; smp++) {
+			fSpiPad = pad;
+			fSpiSmp = smp;
+			uint8_t pid[3] = { 0 }, trim[6] = { 0 };
+			nvtRead(fEventBuf | 0x9Au, pid, sizeof(pid));
+			nvtRead(0x1F64Eu, trim, sizeof(trim));
+			bool okPid = (pid[0] == 0x5Au && pid[1] == 0x62u);
+			bool okTrim = (trim[3] == 0x72u && trim[4] == 0x66u && trim[5] == 0x03u);
+			IOLog("NVT: hwspi4 probe pad=%u smp=%u cg=%08x->%08x pid=%02x%02x%02x trim=%02x%02x%02x%02x%02x%02x\n",
+			    pad, smp, cgPre, cgPost, pid[0], pid[1], pid[2],
+			    trim[0], trim[1], trim[2], trim[3], trim[4], trim[5]);
+			if (okPid && okTrim) {
+				nvtSetPage(fEventBuf);
+				IOLog("NVT: hwspi4 LOCKED pad=%u smp=%u ticks=%u!\n", pad, smp, SPI_TICKS);
+				return true;
+			}
+		}
+	}
+
+	/* Auto-fallback to bit-bang so touch can never regress. */
+	fHwSpi = false;
+	gpioMode0(fMO);
+	gpioMode0(fMI);
+	gpioMode0(fCLK);
+	gpioIn(fMI);
+	gpioOut(fMO, false);
+	gpioOut(fCLK, false);
+	gpioOut(fCS, true);
+	nvtSetPage(fEventBuf);
+	IOLog("NVT: hwspi4 probe miss, reverted to bit-bang\n");
+	return false;
 }
 
 void
