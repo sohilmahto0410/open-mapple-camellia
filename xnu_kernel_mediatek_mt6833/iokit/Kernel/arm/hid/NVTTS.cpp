@@ -42,9 +42,9 @@
 #define GPIO_MODE           0x300u   /* 4 bits per pin, 8 pins per 0x10 stride */
 
 #define NVT_MAX_FINGERS     10
-#define NVT_POINT_BYTES     66
-#define NVT_STALE_MS        500
-#define NVT_POLL_MS         8
+#define NVT_POINT_BYTES     65
+#define NVT_STALE_MS        150
+#define NVT_POLL_MS         4
 #define NVT_DEFAULT_BUF     0x22D00u
 #define NVT_FW_PATH         "/private/var/root/nt36672c_tm_01_ts_fw.bin"
 #define NVT_FW_MAX_BYTES    (192u * 1024u)
@@ -218,6 +218,7 @@ private:
 	uint32_t                fLastX[NVT_MAX_FINGERS];
 	uint32_t                fLastY[NVT_MAX_FINGERS];
 	uint32_t                fReports, fBadLogs, fIdleStreak;
+	uint64_t                fLastGoodAt;
 	uint32_t                fIntLowCnt, fChangeLogs, fDumpLogs;
 	uint8_t                 fPrevHdr[6];
 	uint8_t                 fPrevCsum;
@@ -249,7 +250,7 @@ NVTTS::start(IOService *provider)
 	}
 	fNoPage = 0;
 	PE_parse_boot_argn("mp_touch_nopage", &fNoPage, sizeof(fNoPage));
-	fNoCsum = 1; /* fallback for NT36672C single-finger frames when buf[64] is wrapped */
+	fNoCsum = 0; /* b20 proved strict buf[64] checksum matches bit-exact (da/da, 56/56, 15/15) */
 	PE_parse_boot_argn("mp_touch_nocsum", &fNoCsum, sizeof(fNoCsum));
 	fFwMode = 0; /* 0=off (safe default; never clobber live SRAM), 1=auto when FWINFO broken, 2=force */
 	PE_parse_boot_argn("mp_touch_fw", &fFwMode, sizeof(fFwMode));
@@ -811,10 +812,9 @@ NVTTS::readReport(void)
 	}
 	if (fLog && fDumpLogs < 4 && buf[0] != 0xA1u && buf[0] != 0xFFu) {
 		fDumpLogs++;
-		IOLog("NVT: dmp%u a=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x tail=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x c=%02x/%02x\n",
+		IOLog("NVT: dmp%u a=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x c=%02x/%02x\n",
 		    fDumpLogs,
 		    buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9], buf[10], buf[11],
-		    buf[54], buf[55], buf[56], buf[57], buf[58], buf[59], buf[60], buf[61], buf[62], buf[63], buf[64], buf[65],
 		    buf[64], calc);
 	}
 	static uint32_t sTicks = 0;
@@ -831,13 +831,18 @@ NVTTS::readReport(void)
 			IOLog("NVT: bad/csum hdr %02x %02x %02x %02x c=%02x/%02x\n",
 			    buf[0], buf[1], buf[2], buf[3], buf[64], calc);
 		}
-		if (fDownMap != 0 && ++fIdleStreak >= 3) {
-			liftAll(" (bad streak)");
-			fIdleStreak = 0;
+		if (fDownMap != 0 && fLastGoodAt != 0) {
+			uint64_t ns = 0;
+			absolutetime_to_nanoseconds(mach_absolute_time() - fLastGoodAt, &ns);
+			if (ns / NSEC_PER_MSEC >= NVT_STALE_MS) {
+				liftAll(" (stale)");
+				fIdleStreak = 0;
+			}
 		}
 		return;
 	}
 	fIdleStreak = 0;
+	fLastGoodAt = mach_absolute_time();
 
 	for (uint32_t f = 0; f < NVT_MAX_FINGERS; f++) {
 		if (seen & (1u << f)) {
