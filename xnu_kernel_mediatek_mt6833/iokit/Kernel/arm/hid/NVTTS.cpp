@@ -419,11 +419,13 @@ NVTTS::nvtSetBldCrcBank(uint32_t desAddr, uint32_t sram, uint32_t lenAddr, uint3
 	nvtSetPage(desAddr, 1);
 	nvtWriteRaw((uint8_t)(desAddr & 0x7Fu), b3, 3, 1);
 	uint8_t l3[3] = { (uint8_t)(size & 0xFFu), (uint8_t)((size >> 8) & 0xFFu), (uint8_t)((size >> 16) & 0x01u) };
+	nvtSetPage(lenAddr, 1);
 	nvtWriteRaw((uint8_t)(lenAddr & 0x7Fu), l3, 3, 1);
 	uint8_t c4[4] = {
 		(uint8_t)(crc & 0xFFu), (uint8_t)((crc >> 8) & 0xFFu),
 		(uint8_t)((crc >> 16) & 0xFFu), (uint8_t)((crc >> 24) & 0xFFu)
 	};
+	nvtSetPage(gCrcAddr, 1);
 	nvtWriteRaw((uint8_t)(gCrcAddr & 0x7Fu), c4, 4, 1);
 }
 
@@ -529,24 +531,35 @@ NVTTS::nvtDownloadFW(const uint8_t *fw, uint32_t fwLen)
 		nvtSetBldCrcBank(NVT_ILM_DES_ADDR, parts[0].sram, NVT_ILM_LEN_ADDR, parts[0].size, NVT_G_ILM_CRC_ADDR, parts[0].crc);
 		nvtSetBldCrcBank(NVT_DLM_DES_ADDR, parts[1].sram, NVT_DLM_LEN_ADDR, parts[1].size, NVT_G_DLM_CRC_ADDR, parts[1].crc);
 
+		/* Verify SRAM + BLD CRC registers read back cleanly BEFORE BOOT_RDY. */
+		if (attempt == 0) {
+			uint8_t iv[8] = { 0 }, dv[8] = { 0 }, gc[4] = { 0 }, dc[4] = { 0 }, en0 = 0;
+			nvtRead(parts[0].sram, iv, 8, 1);
+			nvtRead(parts[1].sram, dv, 8, 1);
+			nvtRead(NVT_G_ILM_CRC_ADDR, gc, 4, 1);
+			nvtRead(NVT_G_DLM_CRC_ADDR, dc, 4, 1);
+			nvtRead(NVT_BLD_CRC_EN_ADDR, &en0, 1, 1);
+			IOLog("NVT: fw vrf ilm=%02x%02x%02x%02x(exp %02x%02x%02x%02x) dlm=%02x%02x%02x%02x(exp %02x%02x%02x%02x) g=%08x/%08x en0=%02x\n",
+			    iv[0], iv[1], iv[2], iv[3], fw[parts[0].bin], fw[parts[0].bin + 1], fw[parts[0].bin + 2], fw[parts[0].bin + 3],
+			    dv[0], dv[1], dv[2], dv[3], fw[parts[1].bin], fw[parts[1].bin + 1], fw[parts[1].bin + 2], fw[parts[1].bin + 3],
+			    rdU32LE(gc), rdU32LE(dc), en0);
+		}
+
 		/* nvt_bld_crc_enable() */
 		uint8_t en = 0;
 		nvtRead(NVT_BLD_CRC_EN_ADDR, &en, 1, 1);
 		nvtWriteAddr(NVT_BLD_CRC_EN_ADDR, (uint8_t)(en | 0x80u), 1);
 
-		/* nvt_fw_crc_enable() */
-		nvtSetPage(fEventBuf, 1);
-		uint8_t z = 0x00u, ae = 0xAEu;
-		nvtWriteRaw(0x60u, &z, 1, 1);
-		nvtWriteRaw(0x50u, &ae, 1, 1);
+		/* nvt_fw_crc_enable() — set page before EACH write! */
+		nvtWriteAddr(fEventBuf | 0x60u, 0x00u, 1);
+		nvtWriteAddr(fEventBuf | 0x50u, 0xAEu, 1);
 
 		/* nvt_boot_ready() */
 		nvtWriteAddr(NVT_BOOT_RDY_ADDR, 0x01u, 1);
 		IOSleep(5);
 
-		if (nvtCheckResetState(0xA0u, 25)) {
+		if (nvtCheckResetState(0xA1u, 60)) {
 			nvtLogBldHwCrc(parts[0].crc, parts[1].crc);
-			(void)nvtCheckResetState(0xA1u, 50);
 			uint8_t fwinfo[12] = { 0 }, pid[3] = { 0 }, p00[8] = { 0 };
 			nvtRead(fEventBuf | 0x78u, fwinfo, sizeof(fwinfo), 1);
 			nvtRead(fEventBuf | 0x9Au, pid, sizeof(pid), 1);
@@ -566,7 +579,7 @@ NVTTS::nvtDownloadFW(const uint8_t *fw, uint32_t fwLen)
 void
 NVTTS::tryLoadFirmware(void)
 {
-	if (fFwAttempts >= 10u) {
+	if (fFwAttempts >= 15u) {
 		fFwDone = true;
 		return;
 	}
