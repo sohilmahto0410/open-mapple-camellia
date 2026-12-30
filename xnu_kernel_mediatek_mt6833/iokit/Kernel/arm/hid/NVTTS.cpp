@@ -44,7 +44,7 @@
 #define NVT_MAX_FINGERS     10
 #define NVT_POINT_BYTES     65
 #define NVT_STALE_MS        150
-#define NVT_POLL_MS         4
+#define NVT_POLL_MS         2
 #define NVT_DEFAULT_BUF     0x22D00u
 #define NVT_FW_PATH         "/private/var/root/nt36672c_tm_01_ts_fw.bin"
 #define NVT_FW_MAX_BYTES    (192u * 1024u)
@@ -211,15 +211,15 @@ private:
 	uint32_t                fMO, fMI, fCLK, fCS, fINT;
 	uint32_t                fEventBuf;
 	uint32_t                fPanelW, fPanelH;
-	uint32_t                fMode, fLog, fDelayUs, fNoPage, fNoCsum;
+	uint32_t                fMode, fLog, fDelayUs, fNoPage, fNoCsum, fIntGate;
 	uint32_t                fFwMode, fFwAttempts, fFwTicks;
 	bool                    fFwDone, fFwNeeded;
 	uint32_t                fDownMap;
 	uint32_t                fLastX[NVT_MAX_FINGERS];
 	uint32_t                fLastY[NVT_MAX_FINGERS];
 	uint32_t                fReports, fBadLogs, fIdleStreak;
-	uint64_t                fLastGoodAt;
-	uint32_t                fIntLowCnt, fChangeLogs, fDumpLogs;
+	uint64_t                fLastGoodAt, fLastReadAt;
+	uint32_t                fIntLowCnt, fChangeLogs, fDumpLogs, fHbTicks;
 	uint8_t                 fPrevHdr[6];
 	uint8_t                 fPrevCsum;
 };
@@ -252,6 +252,8 @@ NVTTS::start(IOService *provider)
 	PE_parse_boot_argn("mp_touch_nopage", &fNoPage, sizeof(fNoPage));
 	fNoCsum = 0; /* b20 proved strict buf[64] checksum matches bit-exact (da/da, 56/56, 15/15) */
 	PE_parse_boot_argn("mp_touch_nocsum", &fNoCsum, sizeof(fNoCsum));
+	fIntGate = 1; /* only read 0x22D00 when INT==0 (stops idle SPI hammering that caused a1 08) */
+	PE_parse_boot_argn("mp_touch_intgate", &fIntGate, sizeof(fIntGate));
 	fFwMode = 0; /* 0=off (safe default; never clobber live SRAM), 1=auto when FWINFO broken, 2=force */
 	PE_parse_boot_argn("mp_touch_fw", &fFwMode, sizeof(fFwMode));
 
@@ -461,11 +463,37 @@ NVTTS::timerFired(OSObject *owner, IOTimerEventSource *)
 		return;
 	}
 	if (self->fMode == 2) {
-		if (!self->fFwDone && (++self->fFwTicks % 250u) == 0u) {
+		if (!self->fFwDone && (++self->fFwTicks % 500u) == 0u) {
 			self->tryLoadFirmware();
 		}
-		/* INT is a short pulse and may return high before the sample: poll unconditionally. */
-		self->readReport();
+		if (self->fIntGate) {
+			bool intLow = !self->gpioGet(self->fINT);
+			uint64_t now = mach_absolute_time();
+			if (intLow) {
+				self->fIntLowCnt++;
+				uint64_t sinceReadNs = 0;
+				if (self->fLastReadAt != 0) {
+					absolutetime_to_nanoseconds(now - self->fLastReadAt, &sinceReadNs);
+				}
+				if (self->fLastReadAt == 0 || sinceReadNs / NSEC_PER_MSEC >= 6u) {
+					self->fLastReadAt = now;
+					self->readReport();
+				}
+			} else if (self->fDownMap != 0 && self->fLastGoodAt != 0) {
+				uint64_t ns = 0;
+				absolutetime_to_nanoseconds(now - self->fLastGoodAt, &ns);
+				if (ns / NSEC_PER_MSEC >= NVT_STALE_MS) {
+					self->liftAll(" (stale)");
+				}
+			}
+			if (self->fLog && (++self->fHbTicks % 500u) == 0u) {
+				IOLog("NVT: hb int=%d lo=%u down=%x reps=%u gate=1\n",
+				    intLow ? 0 : 1, self->fIntLowCnt, self->fDownMap, self->fReports);
+				self->fIntLowCnt = 0;
+			}
+		} else {
+			self->readReport();
+		}
 		self->fTimer->setTimeoutMS(NVT_POLL_MS);
 	} else if (self->fDownMap) {
 		self->liftAll(" (timeout)");

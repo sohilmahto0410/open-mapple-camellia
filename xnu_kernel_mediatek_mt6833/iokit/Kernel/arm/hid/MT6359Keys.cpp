@@ -146,10 +146,14 @@ MT6359Keys::readPMIC(uint16_t addr, uint16_t *out)
 bool
 MT6359Keys::writePMICGpu(uint16_t addr, uint16_t val)
 {
-	/* Hard allowlist: ONLY MT6359P GPU rails verified from live.dtb //gpufreq
-	 * (buck_vproc1 phandle 106, ldo_vsram_md phandle 107) and torvalds/linux
-	 * include/linux/mfd/mt6359p/registers.h. */
-	if (addr != 0x1708u && addr != 0x172eu && addr != 0x1f2eu && addr != 0x1b4au) {
+	/* Hard allowlist: ONLY MT6359P GPU rails (buck_vproc1, ldo_vsram_md) and
+	 * big-cluster CPU rail (buck_vgpu11 ELR0 0x15b4, strictly clamped <= 675 mV = 0x2c)
+	 * verified from live.dtb and mt6359p/registers.h. */
+	if (addr == 0x15b4u) {
+		if ((val & 0x7fu) > 0x2cu) {
+			return false;
+		}
+	} else if (addr != 0x1708u && addr != 0x172eu && addr != 0x1f2eu && addr != 0x1b4au) {
 		return false;
 	}
 	if (fLock == NULL) {
