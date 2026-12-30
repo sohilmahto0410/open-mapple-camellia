@@ -374,8 +374,61 @@ jobs:
           for old_r, new_r in fb_reps:
               assert fbs.count(old_r) == 1, f"MappleFramebuffer.cpp b3a8 anchor count={fbs.count(old_r)} for {old_r!r}"
               fbs = fbs.replace(old_r, new_r, 1)
+          # Add native 90 Hz support (mp_panel_hz=90) without sending Xiaomi-specific DSI DCS
+          # commands: camellia's panel is already initialized in 90 Hz mode (modeId 2) by Android.
+          # Updates vsync timer (11111 us), periodOr60 fallback, IOMFBDisplayRefresh (11.111 ms),
+          # and allows mp_fb_hz=90.
+          hz90_reps = [
+              (
+                  "\t\t\tnanoseconds_to_absolutetime(16666667, &p);\n",
+                  "\t\t\tnanoseconds_to_absolutetime((uint64_t)(fTickUs ? fTickUs : 16667) * 1000ull, &p);\n",
+              ),
+              (
+                  "\tif (fHzMode != 60 && fHzMode != 120 && fHzMode != 1) {\n",
+                  "\tif (fHzMode != 60 && fHzMode != 90 && fHzMode != 120 && fHzMode != 1) {\n",
+              ),
+              (
+                  "\tfHzWant = fHzMode == 120 ? 120 : 0;     /* done at the first vsync tick with frame ends known */\n",
+                  "\tfHzWant = fHzMode == 120 ? 120 : 0;     /* done at the first vsync tick with frame ends known */\n"
+                  "\tif (fHzMode == 90) {\n"
+                  "\t\tfPanelHz = 90;\n"
+                  "\t\tfTickUs = 11111;\n"
+                  "\t}\n",
+              ),
+              (
+                  "\tif (PE_parse_boot_argn_alias(\"mp_fb_hz\", \"sweetfb_hz\", &hz, sizeof(hz))) {\n"
+                  "\t\tfFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;\n"
+                  "\t}\n",
+                  "\tif (PE_parse_boot_argn_alias(\"mp_fb_hz\", \"sweetfb_hz\", &hz, sizeof(hz))) {\n"
+                  "\t\tuint32_t _cap_hz = 60;\n"
+                  "\t\tPE_parse_boot_argn_alias(\"mp_panel_hz\", \"vivapanelhz\", &_cap_hz, sizeof(_cap_hz));\n"
+                  "\t\tif (_cap_hz != 90 && _cap_hz != 120) { _cap_hz = 60; }\n"
+                  "\t\tfFlushTicks = (hz == 0 || hz >= _cap_hz) ? 1 : _cap_hz / hz;\n"
+                  "\t}\n",
+              ),
+              (
+                  "\tfVsync->setTimeoutUS(MAPPLE_FB_VSYNC_US);\n",
+                  "\tfVsync->setTimeoutUS(fTickUs);\n",
+              ),
+              (
+                  "\t\tnanoseconds_to_absolutetime(8333333, &step);\n"
+                  "\t\tOSNumber *minI = OSNumber::withNumber((unsigned long long)((8333333ull << 32) / 1000000000ull), 32);\n",
+                  "\t\tuint64_t _minNs = (fHzMode == 90) ? 11111111ull : 8333333ull;\n"
+                  "\t\tnanoseconds_to_absolutetime(_minNs, &step);\n"
+                  "\t\tOSNumber *minI = OSNumber::withNumber((unsigned long long)((_minNs << 32) / 1000000000ull), 32);\n",
+              ),
+              (
+                  "\tIOLog(\"FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\\n\",\n"
+                  "\t    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);\n",
+                  "\tIOLog(\"FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u (%u Hz, tick %u us, duty %u%%)\\n\",\n"
+                  "\t    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH, fPanelHz, fTickUs, fDuty);\n",
+              ),
+          ]
+          for old_r, new_r in hz90_reps:
+              assert fbs.count(old_r) == 1, f"MappleFramebuffer.cpp 90Hz anchor count={fbs.count(old_r)} for {old_r!r}"
+              fbs = fbs.replace(old_r, new_r, 1)
           open(fb, "w").write(fbs)
-          print("Enabled AppleCLCD (MappleFramebuffer.cpp) + mp_fb_alwayson + b3a8 conversion for MT6833!")
+          print("Enabled AppleCLCD (MappleFramebuffer.cpp) + mp_fb_alwayson + b3a8 + mp_panel_hz=90 for MT6833!")
 
           # Enable MTKEINT (apirq@1000b000, SPI 0xd4) for MT6833, masking & acking
           # all 151 lines BEFORE enabling parent level-high INTID 212 so stale Linux
