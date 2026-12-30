@@ -153,7 +153,11 @@ MT6359Keys::writePMICGpu(uint16_t addr, uint16_t val)
 		if ((val & 0x7fu) > 0x2cu) {
 			return false;
 		}
-	} else if (addr != 0x1708u && addr != 0x172eu && addr != 0x1f2eu && addr != 0x1b4au) {
+	} else if (addr == 0x172eu) {
+		if ((val & 0x7fu) > 0x30u) { /* <= 700 mV (verified Android OPP[01] 940 MHz) */
+			return false;
+		}
+	} else if (addr != 0x1708u && addr != 0x1f2eu && addr != 0x1b4au) {
 		return false;
 	}
 	if (fLock == NULL) {

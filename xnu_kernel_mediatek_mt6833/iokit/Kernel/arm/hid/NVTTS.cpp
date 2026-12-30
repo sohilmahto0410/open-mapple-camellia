@@ -211,7 +211,7 @@ private:
 	uint32_t                fMO, fMI, fCLK, fCS, fINT;
 	uint32_t                fEventBuf;
 	uint32_t                fPanelW, fPanelH;
-	uint32_t                fMode, fLog, fDelayUs, fNoPage, fNoCsum, fIntGate;
+	uint32_t                fMode, fLog, fDelayUs, fNoPage, fNoCsum, fIntGate, fPollMs;
 	uint32_t                fFwMode, fFwAttempts, fFwTicks;
 	bool                    fFwDone, fFwNeeded;
 	uint32_t                fDownMap;
@@ -220,6 +220,7 @@ private:
 	uint32_t                fReports, fBadLogs, fIdleStreak;
 	uint64_t                fLastGoodAt, fLastReadAt;
 	uint32_t                fIntLowCnt, fChangeLogs, fDumpLogs, fHbTicks;
+	uint32_t                fOkInt0, fOkInt1;
 	uint8_t                 fPrevHdr[6];
 	uint8_t                 fPrevCsum;
 };
@@ -252,8 +253,13 @@ NVTTS::start(IOService *provider)
 	PE_parse_boot_argn("mp_touch_nopage", &fNoPage, sizeof(fNoPage));
 	fNoCsum = 0; /* b20 proved strict buf[64] checksum matches bit-exact (da/da, 56/56, 15/15) */
 	PE_parse_boot_argn("mp_touch_nocsum", &fNoCsum, sizeof(fNoCsum));
-	fIntGate = 1; /* only read 0x22D00 when INT==0 (stops idle SPI hammering that caused a1 08) */
+	fIntGate = 0; /* b22 proved reading during INT==0 returns a1 08 (reps=0); keep 8ms poll + log r0/r1 */
 	PE_parse_boot_argn("mp_touch_intgate", &fIntGate, sizeof(fIntGate));
+	fPollMs = 8;
+	PE_parse_boot_argn("mp_touch_pollms", &fPollMs, sizeof(fPollMs));
+	if (fPollMs < 2 || fPollMs > 50) {
+		fPollMs = 8;
+	}
 	fFwMode = 0; /* 0=off (safe default; never clobber live SRAM), 1=auto when FWINFO broken, 2=force */
 	PE_parse_boot_argn("mp_touch_fw", &fFwMode, sizeof(fFwMode));
 
@@ -494,7 +500,7 @@ NVTTS::timerFired(OSObject *owner, IOTimerEventSource *)
 		} else {
 			self->readReport();
 		}
-		self->fTimer->setTimeoutMS(NVT_POLL_MS);
+		self->fTimer->setTimeoutMS(self->fPollMs);
 	} else if (self->fDownMap) {
 		self->liftAll(" (timeout)");
 	}
@@ -847,10 +853,10 @@ NVTTS::readReport(void)
 	}
 	static uint32_t sTicks = 0;
 	if (fLog && (sTicks++ % 250u) == 0u) {
-		IOLog("NVT: hb int=%d lo=%u hdr=%02x %02x %02x %02x %02x %02x %02x %02x c=%02x/%02x down=%x reps=%u\n",
+		IOLog("NVT: hb int=%d lo=%u hdr=%02x %02x %02x %02x %02x %02x %02x %02x c=%02x/%02x down=%x reps=%u r0=%u r1=%u\n",
 		    intVal ? 1 : 0, fIntLowCnt,
 		    buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
-		    buf[64], calc, fDownMap, fReports);
+		    buf[64], calc, fDownMap, fReports, fOkInt0, fOkInt1);
 		fIntLowCnt = 0;
 	}
 	uint32_t seen = parseReport(buf, xs, ys);
@@ -871,6 +877,7 @@ NVTTS::readReport(void)
 	}
 	fIdleStreak = 0;
 	fLastGoodAt = mach_absolute_time();
+	if (intVal) { fOkInt1++; } else { fOkInt0++; }
 
 	for (uint32_t f = 0; f < NVT_MAX_FINGERS; f++) {
 		if (seen & (1u << f)) {
