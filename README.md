@@ -8,6 +8,9 @@ Experimental port of Open Mapple (XNU 11215) for the **Redmi Note 10T 5G / Note 
 - **[`CLAUDE.md`](CLAUDE.md)** — AI-assistant & contributor guide to replicate this port cleanly (hardware map, safety rules, build/repack/jump workflow, solved debugging playbook)
 - **[`PROGRESS.md`](PROGRESS.md)** — Full milestone log from `b16` through `b25` + GCE-halt fix
 
+## Live Screenshot (`b25`, `M2103K19C`)
+<img src="docs/camellia-ios-b25.png" alt="Open Mapple iOS 18.7.10 About screen on Redmi Note 10T 5G (M2103K19C)" width="280">
+
 ## Current Status (`b25` + GCE-halt shim)
 - **Boot & Storage:** Boots Open Mapple XNU 11215 read-write from internal UFS 2.2 (`xnusys` `p61`, `/dev/block/sdc61`) via RAM-only Linux hot-jump (`uefi_jump_nopaint.ko`). Rebooting always returns to untouched Android.
 - **CPU:** 8 cores online (`6× A55 + 2× A76`); A76 boosted to **`2203 MHz @ 775 mV`** (`fast_cpus=0xc0`).
