@@ -172,6 +172,15 @@ private:
 	static uint32_t rdU32LE(const uint8_t *p) {
 		return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 	}
+	inline void nvtFastWriteByte(uint8_t tx) {
+		for (int i = 7; i >= 0; i--) {
+			gpioSet(fMO, (tx >> i) & 1);
+			gpioSet(fCLK, true);
+			(void)gpioGet(fMI); /* MMIO read settles pad (~100-200 ns half-period) */
+			gpioSet(fCLK, false);
+			(void)gpioGet(fMI);
+		}
+	}
 	void nvtWriteSram(const uint8_t *src, uint32_t sram, uint32_t size);
 	void nvtSetBldCrcBank(uint32_t desAddr, uint32_t sram, uint32_t lenAddr, uint32_t size, uint32_t gCrcAddr, uint32_t crc);
 	void nvtLogBldHwCrc(uint32_t ilmCrc, uint32_t dlmCrc);
@@ -406,8 +415,15 @@ NVTTS::nvtWriteSram(const uint8_t *src, uint32_t sram, uint32_t size)
 		if (chunk > NVT_FW_CHUNK) {
 			chunk = NVT_FW_CHUNK;
 		}
-		nvtSetPage(sram + off, 1);
-		nvtWriteRaw((uint8_t)((sram + off) & 0x7Fu), src + off, chunk, 1);
+		uint32_t addr = sram + off;
+		nvtSetPage(addr, 1);
+		gpioSet(fCS, false);
+		nvtFastWriteByte((uint8_t)((addr & 0x7Fu) | 0x80u));
+		for (uint32_t i = 0; i < chunk; i++) {
+			nvtFastWriteByte(src[off + i]);
+		}
+		gpioSet(fCS, true);
+		IODelay(15);
 		off += chunk;
 	}
 }
@@ -503,11 +519,24 @@ NVTTS::nvtDownloadFW(const uint8_t *fw, uint32_t fwLen)
 	IOLog("NVT: fw dl start len=%u parts=%u ilm=0x%x+0x%x dlm=0x%x+0x%x\n",
 	    fwLen, nparts, parts[0].sram, parts[0].size, parts[1].sram, parts[1].size);
 
-	for (uint32_t attempt = 0; attempt < 3; attempt++) {
+	for (uint32_t attempt = 0; attempt < 1; attempt++) {
 		/* nvt_bootloader_reset() */
 		nvtWriteAddr(NVT_SWRST_N8_ADDR, 0x69u, 1);
 		IOSleep(5);
 		nvtWriteAddr(NVT_SPI_RD_FAST_ADDR, 0x00u, 1);
+
+		/* Fast 1 ms write/readback sanity test on BLD + SRAM before uploading 97 KiB. */
+		uint8_t pat[4] = { 0x11u, 0x22u, 0x33u, 0x44u }, rb[4] = { 0 };
+		uint8_t s0 = 0x5Au, rs0 = 0, rdFast = 0, enPre = 0;
+		nvtRead(NVT_SPI_RD_FAST_ADDR, &rdFast, 1, 1);
+		nvtRead(NVT_BLD_CRC_EN_ADDR, &enPre, 1, 1);
+		nvtSetPage(NVT_G_ILM_CRC_ADDR, 1);
+		nvtWriteRaw((uint8_t)(NVT_G_ILM_CRC_ADDR & 0x7Fu), pat, 4, 1);
+		nvtRead(NVT_G_ILM_CRC_ADDR, rb, 4, 1);
+		nvtWriteAddr(0x00000u, s0, 1);
+		nvtRead(0x00000u, &rs0, 1, 1);
+		IOLog("NVT: fw wtest g=%02x%02x%02x%02x(exp 11223344) s0=%02x(exp 5a) fast=%02x en=%02x\n",
+		    rb[0], rb[1], rb[2], rb[3], rs0, rdFast, enPre);
 
 		/* Write all non-zero partitions (size + 1 bytes each, per nt36xxx_fw_update.c). */
 		bool bad = false;
@@ -558,7 +587,7 @@ NVTTS::nvtDownloadFW(const uint8_t *fw, uint32_t fwLen)
 		nvtWriteAddr(NVT_BOOT_RDY_ADDR, 0x01u, 1);
 		IOSleep(5);
 
-		if (nvtCheckResetState(0xA1u, 60)) {
+		if (nvtCheckResetState(0xA1u, 30)) {
 			nvtLogBldHwCrc(parts[0].crc, parts[1].crc);
 			uint8_t fwinfo[12] = { 0 }, pid[3] = { 0 }, p00[8] = { 0 };
 			nvtRead(fEventBuf | 0x78u, fwinfo, sizeof(fwinfo), 1);
