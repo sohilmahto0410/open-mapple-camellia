@@ -44,7 +44,7 @@
 #define NVT_MAX_FINGERS     10
 #define NVT_POINT_BYTES     65
 #define NVT_STALE_MS        500
-#define NVT_POLL_MS         10
+#define NVT_POLL_MS         8
 #define NVT_DEFAULT_BUF     0x21C00u
 
 class NVTTS : public MappleHIDTouch {
@@ -128,6 +128,13 @@ private:
 		}
 		spiDelay();
 		gpioSet(fCS, true);
+	}
+	static bool nvtChecksumOK(const uint8_t *b) {
+		uint8_t s = 0;
+		for (int i = 0; i < 64; i++) {
+			s = (uint8_t)(s + b[i]);
+		}
+		return b[64] == (uint8_t)(~s + 1);
 	}
 	uint32_t parseReport(const uint8_t *buf, uint32_t *xs, uint32_t *ys);
 	void liftAll(const char *why);
@@ -268,10 +275,8 @@ NVTTS::timerFired(OSObject *owner, IOTimerEventSource *)
 		return;
 	}
 	if (self->fMode == 2) {
-		/* INT is an edge-falling pulse (returns high between packets while a finger stays down). */
-		if (!self->gpioGet(self->fINT) || self->fDownMap != 0) {
-			self->readReport();
-		}
+		/* INT is a short pulse and may return high before the sample: poll unconditionally. */
+		self->readReport();
 		self->fTimer->setTimeoutMS(NVT_POLL_MS);
 	} else if (self->fDownMap) {
 		self->liftAll(" (timeout)");
@@ -295,13 +300,15 @@ NVTTS::liftAll(const char *why)
 uint32_t
 NVTTS::parseReport(const uint8_t *buf, uint32_t *xs, uint32_t *ys)
 {
-	/* All 0x00 or 0xFF means bus idle / no firmware response. */
-	bool anyNonZero = false, anyNonFF = false;
-	for (uint32_t i = 0; i < 8; i++) {
-		if (buf[i] != 0x00) anyNonZero = true;
-		if (buf[i] != 0xFF) anyNonFF = true;
+	/* Reject all-zero frames (they pass the checksum) and checksum failures. */
+	bool anyNonZero = false;
+	for (uint32_t i = 0; i < NVT_POINT_BYTES; i++) {
+		if (buf[i] != 0x00) {
+			anyNonZero = true;
+			break;
+		}
 	}
-	if (!anyNonZero || !anyNonFF) {
+	if (!anyNonZero || !nvtChecksumOK(buf)) {
 		return 0xFFFFFFFFu;
 	}
 	uint32_t seen = 0;
@@ -317,13 +324,7 @@ NVTTS::parseReport(const uint8_t *buf, uint32_t *xs, uint32_t *ys)
 			continue;
 		}
 		uint32_t f = rawId - 1u;
-		if (st == 1 || st == 2 || st == 3) {
-			uint8_t w = buf[off + 4];
-			uint8_t p = buf[off + 5];
-			/* Reject floating/noisy SPI reads where width/pressure are both 0xFF. */
-			if (w == 0xFF && p == 0xFF) {
-				continue;
-			}
+		if (st == 1 || st == 2) {
 			uint32_t x = ((uint32_t)buf[off + 1] << 4) | (buf[off + 3] >> 4);
 			uint32_t y = ((uint32_t)buf[off + 2] << 4) | (buf[off + 3] & 0x0Fu);
 			if (x >= fPanelW || y >= fPanelH) {
@@ -345,55 +346,17 @@ NVTTS::readReport(void)
 	nvtRead(fEventBuf, buf, sizeof(buf));
 	uint32_t seen = parseReport(buf, xs, ys);
 	if (seen == 0xFFFFFFFFu) {
-		if (fDownMap != 0 && ++fIdleStreak <= 3) {
-			/* Keep finger state across brief SPI idle glitches during fast drags. */
-			if (fMode == 1) {
-				fTimer->setTimeoutMS(NVT_STALE_MS);
-			}
-			return;
-		}
 		if (fLog && fBadLogs++ < 10) {
-			IOLog("NVT: idle/bad hdr %02x %02x %02x %02x\n", buf[0], buf[1], buf[2], buf[3]);
+			IOLog("NVT: bad/csum hdr %02x %02x %02x %02x csum=%02x\n",
+			    buf[0], buf[1], buf[2], buf[3], buf[64]);
+		}
+		if (fDownMap != 0 && ++fIdleStreak >= 5) {
+			liftAll(" (bad streak)");
+			fIdleStreak = 0;
 		}
 		return;
 	}
 	fIdleStreak = 0;
-
-	/* Double-read verify any newly appearing finger or huge single-frame jump (>300 px)
-	 * to kill transient SPI ghost touches (e.g. f3/f6/f7 at y=31,97) and bogus lift jumps. */
-	bool suspect = (seen & ~fDownMap) != 0;
-	for (uint32_t f = 0; !suspect && f < NVT_MAX_FINGERS; f++) {
-		if ((seen & fDownMap & (1u << f))) {
-			int dx = (int)xs[f] - (int)fLastX[f];
-			int dy = (int)ys[f] - (int)fLastY[f];
-			if (dx < -300 || dx > 300 || dy < -300 || dy > 300) {
-				suspect = true;
-			}
-		}
-	}
-	if (suspect) {
-		uint8_t buf2[NVT_POINT_BYTES];
-		uint32_t xs2[NVT_MAX_FINGERS] = { 0 }, ys2[NVT_MAX_FINGERS] = { 0 };
-		IODelay(150);
-		nvtRead(fEventBuf, buf2, sizeof(buf2));
-		uint32_t seen2 = parseReport(buf2, xs2, ys2);
-		if (seen2 == 0xFFFFFFFFu) {
-			return;
-		}
-		uint32_t confirmed = 0;
-		for (uint32_t f = 0; f < NVT_MAX_FINGERS; f++) {
-			if ((seen & seen2) & (1u << f)) {
-				int dx = (int)xs[f] - (int)xs2[f];
-				int dy = (int)ys[f] - (int)ys2[f];
-				if (dx >= -48 && dx <= 48 && dy >= -48 && dy <= 48) {
-					xs[f] = xs2[f];
-					ys[f] = ys2[f];
-					confirmed |= (1u << f);
-				}
-			}
-		}
-		seen = confirmed;
-	}
 
 	for (uint32_t f = 0; f < NVT_MAX_FINGERS; f++) {
 		if (seen & (1u << f)) {

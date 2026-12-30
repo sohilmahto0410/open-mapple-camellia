@@ -33,7 +33,23 @@ jobs:
 
       - name: Clone open-mapple/mapple_gpu_mali
         run: |
-          git clone --depth 1 https://github.com/open-mapple/mapple_gpu_mali.git gpu
+          git init -q gpu
+          git -C gpu fetch -q --depth 1 https://github.com/open-mapple/mapple_gpu_mali.git 107d418a6714757830b90aff29d0faa9687189d4
+          git -C gpu checkout -q FETCH_HEAD
+
+      - name: Cache Mesa
+        id: mesa
+        uses: actions/cache@v4
+        with:
+          path: |
+            gpu/mesa/build-ios
+            gpu/mesa/build-macos
+            gpu/mesa/out
+            gpu/mesa/src
+            gpu/ios/out/lib
+            gpu/libdrm-xnu/out
+            gpu/.venv
+          key: mesa-107d418a6714757830b90aff29d0faa9687189d4-${{ inputs.runner || 'macos-15' }}
 
       - name: Patch MappleMTLDriver for camellia iOS 18.7 (disable XR10 / handle b3a8)
         run: |
@@ -53,7 +69,7 @@ jobs:
 
           # 2) Support MTLPixelFormatRGB10A8_2P_XR10 (550) / _sRGB (551) used by
           #    iOS 18.7 backboardd for bi-planar 'b3a8' swapchain surfaces (plane 0:
-          #    32-bit packed BGR10_XR, plane 1: A8), plus 552/553 fallback.
+          #    32-bit packed BGR10_XR, plane 1: A8).
           vf_p = "gpu/driver/vmg_formats.m"
           vf = open(vf_p).read()
           old_vf = "    case MTLPixelFormatBGRA10_XR: case MTLPixelFormatBGRA10_XR_sRGB: return PIPE_FORMAT_R16G16B16A16_FLOAT;\n"
@@ -65,22 +81,11 @@ jobs:
           vf = vf.replace(old_vf, new_vf, 1)
           open(vf_p, "w").write(vf)
 
-          cm_p = "gpu/driver/metal/VMCommon.m"
-          cm = open(cm_p).read()
-          old_cm = "    case MTLPixelFormatDepth32Float_Stencil8: case MTLPixelFormatBGRA10_XR: case MTLPixelFormatBGRA10_XR_sRGB:\n"
-          new_cm = (
-              "    case MTLPixelFormatDepth32Float_Stencil8: case (MTLPixelFormat)550: case (MTLPixelFormat)551:\n"
-              "    case MTLPixelFormatBGRA10_XR: case MTLPixelFormatBGRA10_XR_sRGB:\n"
-          )
-          assert cm.count(old_cm) == 1, "VMCommon.m anchor not found!"
-          cm = cm.replace(old_cm, new_cm, 1)
-          open(cm_p, "w").write(cm)
-
           sc_p = "gpu/driver/vmg_screen.c"
           sc = open(sc_p).read()
           old_sc1 = "    if ((d->mtl_format == 554 || d->mtl_format == 555) && !d->rotation) {\n"
           new_sc1 = (
-              "    if ((d->mtl_format == 550 || d->mtl_format == 551 || d->mtl_format == 552 || d->mtl_format == 553 || d->mtl_format == 554 || d->mtl_format == 555) && !d->rotation) {\n"
+              "    if ((d->mtl_format == 550 || d->mtl_format == 551 || d->mtl_format == 554 || d->mtl_format == 555) && !d->rotation) {\n"
           )
           assert sc.count(old_sc1) == 1, "vmg_screen.c xr import anchor not found!"
           sc = sc.replace(old_sc1, new_sc1, 1)
@@ -89,21 +94,73 @@ jobs:
           new_sc2 = (
               "bool vmg_texture_is_xr(const vmg_texture *t) {\n"
               "    return t->mtl_format == 554 || t->mtl_format == 555 ||\n"
-              "           ((t->mtl_format == 550 || t->mtl_format == 551 || t->mtl_format == 552 || t->mtl_format == 553) && t->surface_copy);\n"
+              "           ((t->mtl_format == 550 || t->mtl_format == 551) && t->surface_copy);\n"
               "}\n"
           )
           assert sc.count(old_sc2) == 1, "vmg_screen.c vmg_texture_is_xr anchor not found!"
           sc = sc.replace(old_sc2, new_sc2, 1)
 
-          old_sc3 = "        out[c] = _mesa_float_to_half(t->mtl_format == 555 ? srgb_ext(v, true) : v);\n"
-          new_sc3 = "        out[c] = _mesa_float_to_half((t->mtl_format == 551 || t->mtl_format == 553 || t->mtl_format == 555) ? srgb_ext(v, true) : v);\n"
-          assert sc.count(old_sc3) == 1, "vmg_screen.c unpack srgb anchor not found!"
+          old_sc3 = (
+              "void vmg_xr_unpack(const vmg_texture *t, uint32_t p, uint16_t out[4])\n"
+              "{\n"
+              "    for (int c = 0; c < 3; c++) {\n"
+              "        float v = ((float)((p >> (20 - 10 * c)) & 1023) - 384) / 510;\n"
+              "        out[c] = _mesa_float_to_half(t->mtl_format == 555 ? srgb_ext(v, true) : v);\n"
+              "    }\n"
+              "    out[3] = _mesa_float_to_half(1);\n"
+              "}\n"
+              "\n"
+              "uint32_t vmg_xr_pack(const vmg_texture *t, const uint16_t in[4])\n"
+              "{\n"
+              "    uint32_t p = 3u << 30;\n"
+              "    for (int c = 0; c < 3; c++) {\n"
+              "        float v = _mesa_half_to_float(in[c]);\n"
+              "        if (t->mtl_format == 555) v = srgb_ext(v, false);\n"
+              "        p |= (uint32_t)CLAMP(lroundf(v * 510 + 384), 0, 1023) << (20 - 10 * c);\n"
+              "    }\n"
+              "    return p;\n"
+              "}\n"
+          )
+          new_sc3 = (
+              "static uint16_t g_xr_un_lin[1024], g_xr_un_srgb[1024];\n"
+              "static uint16_t g_xr_pk_lin[65536], g_xr_pk_srgb[65536];\n"
+              "static int g_xr_lut_ready;\n"
+              "static void xr_lut_init(void)\n"
+              "{\n"
+              "    if (__atomic_load_n(&g_xr_lut_ready, __ATOMIC_ACQUIRE)) return;\n"
+              "    for (uint32_t i = 0; i < 1024; i++) {\n"
+              "        float v = ((float)i - 384.0f) / 510.0f;\n"
+              "        g_xr_un_lin[i] = _mesa_float_to_half(v);\n"
+              "        g_xr_un_srgb[i] = _mesa_float_to_half(srgb_ext(v, true));\n"
+              "    }\n"
+              "    for (uint32_t h = 0; h < 65536; h++) {\n"
+              "        float v = _mesa_half_to_float((uint16_t)h);\n"
+              "        if (isnan(v)) v = 0.0f;\n"
+              "        g_xr_pk_lin[h] = (uint16_t)CLAMP(lroundf(v * 510.0f + 384.0f), 0, 1023);\n"
+              "        g_xr_pk_srgb[h] = (uint16_t)CLAMP(lroundf(srgb_ext(v, false) * 510.0f + 384.0f), 0, 1023);\n"
+              "    }\n"
+              "    __atomic_store_n(&g_xr_lut_ready, 1, __ATOMIC_RELEASE);\n"
+              "}\n"
+              "\n"
+              "void vmg_xr_unpack(const vmg_texture *t, uint32_t p, uint16_t out[4])\n"
+              "{\n"
+              "    xr_lut_init();\n"
+              "    const uint16_t *lut = (t->mtl_format == 551 || t->mtl_format == 555) ? g_xr_un_srgb : g_xr_un_lin;\n"
+              "    out[0] = lut[(p >> 20) & 1023];\n"
+              "    out[1] = lut[(p >> 10) & 1023];\n"
+              "    out[2] = lut[p & 1023];\n"
+              "    out[3] = 0x3c00u; /* 1.0h */\n"
+              "}\n"
+              "\n"
+              "uint32_t vmg_xr_pack(const vmg_texture *t, const uint16_t in[4])\n"
+              "{\n"
+              "    xr_lut_init();\n"
+              "    const uint16_t *lut = (t->mtl_format == 551 || t->mtl_format == 555) ? g_xr_pk_srgb : g_xr_pk_lin;\n"
+              "    return (3u << 30) | ((uint32_t)lut[in[0]] << 20) | ((uint32_t)lut[in[1]] << 10) | (uint32_t)lut[in[2]];\n"
+              "}\n"
+          )
+          assert sc.count(old_sc3) == 1, "vmg_screen.c xr unpack/pack anchor not found!"
           sc = sc.replace(old_sc3, new_sc3, 1)
-
-          old_sc4 = "        if (t->mtl_format == 555) v = srgb_ext(v, false);\n"
-          new_sc4 = "        if (t->mtl_format == 551 || t->mtl_format == 553 || t->mtl_format == 555) v = srgb_ext(v, false);\n"
-          assert sc.count(old_sc4) == 1, "vmg_screen.c pack srgb anchor not found!"
-          sc = sc.replace(old_sc4, new_sc4, 1)
 
           # Copy plane 1 (A8 alpha) for bi-planar 'b3a8' (550/551) in vmg_exec.c xr_copy()
           ex_p = "gpu/driver/vmg_exec.c"
@@ -145,6 +202,19 @@ jobs:
               "}\n"
           )
           new_ex_fn = (
+              "static uint16_t g_a8_to_fp16[256];\n"
+              "static uint8_t  g_fp16_to_a8[65536];\n"
+              "static int      g_a8_lut_ready;\n"
+              "static void a8_lut_init(void)\n"
+              "{\n"
+              "    if (__atomic_load_n(&g_a8_lut_ready, __ATOMIC_ACQUIRE)) return;\n"
+              "    for (uint32_t i = 0; i < 256; i++) g_a8_to_fp16[i] = _mesa_float_to_half((float)i / 255.0f);\n"
+              "    for (uint32_t h = 0; h < 65536; h++) {\n"
+              "        float v = _mesa_half_to_float((uint16_t)h);\n"
+              "        g_fp16_to_a8[h] = isnan(v) ? 0 : (uint8_t)CLAMP(lroundf(v * 255.0f), 0, 255);\n"
+              "    }\n"
+              "    __atomic_store_n(&g_a8_lut_ready, 1, __ATOMIC_RELEASE);\n"
+              "}\n"
               "static void xr_copy(vmg_device *dev, vmg_texture *t, IOSurfaceRef s, uint8_t *base, size_t bpr, bool to_texture)\n"
               "{\n"
               "    uint32_t w = t->res->width0, h = t->res->height0;\n"
@@ -152,6 +222,7 @@ jobs:
               "    uint8_t *abase = has_alpha ? IOSurfaceGetBaseAddressOfPlane(s, 1) : NULL;\n"
               "    size_t abpr = has_alpha ? IOSurfaceGetBytesPerRowOfPlane(s, 1) : 0;\n"
               "    if (has_alpha && (!abase || abpr < w)) has_alpha = false;\n"
+              "    if (has_alpha) a8_lut_init();\n"
               "    struct pipe_box box;\n"
               "    u_box_2d(0, 0, (int)w, (int)h, &box);\n"
               "    if (to_texture) {\n"
@@ -163,7 +234,7 @@ jobs:
               "                uint16_t *dst = tmp + 4 * ((size_t)y * w + x);\n"
               "                memcpy(&p, base + y * bpr + x * 4, 4);\n"
               "                vmg_xr_unpack(t, p, dst);\n"
-              "                if (has_alpha) dst[3] = _mesa_float_to_half((float)abase[y * abpr + x] / 255.0f);\n"
+              "                if (has_alpha) dst[3] = g_a8_to_fp16[abase[y * abpr + x]];\n"
               "            }\n"
               "        dev->pipe->texture_subdata(dev->pipe, t->res, 0, PIPE_MAP_WRITE, &box, tmp, w * 8, 0);\n"
               "        free(tmp);\n"
@@ -178,7 +249,7 @@ jobs:
               "            memcpy(px, m + y * x->stride + i * 8, 8);\n"
               "            uint32_t p = vmg_xr_pack(t, px);\n"
               "            memcpy(base + y * bpr + i * 4, &p, 4);\n"
-              "            if (has_alpha) abase[y * abpr + i] = (uint8_t)CLAMP(lroundf(_mesa_half_to_float(px[3]) * 255.0f), 0, 255);\n"
+              "            if (has_alpha) abase[y * abpr + i] = g_fp16_to_a8[px[3]];\n"
               "        }\n"
               "    dev->pipe->texture_unmap(dev->pipe, x);\n"
               "}\n"
@@ -292,8 +363,10 @@ jobs:
           if [ "$BREW_PREFIX" != "/opt/homebrew" ]; then
             sed -i '' "s|/opt/homebrew|$BREW_PREFIX|g" mesa/cross/macos-native.ini mesa/build.sh
           fi
-          bash mesa/build.sh macos-nosmoke
-          bash ios/build.sh mesa
+          if [ "${{ steps.mesa.outputs.cache-hit }}" != "true" ]; then
+            bash mesa/build.sh macos-nosmoke
+            bash ios/build.sh mesa
+          fi
           bash ios/build.sh driver
           xcrun strip -S ios/out/MappleMTLDriver.bundle/MappleMTLDriver || true
           codesign -s - -f ios/out/MappleMTLDriver.bundle

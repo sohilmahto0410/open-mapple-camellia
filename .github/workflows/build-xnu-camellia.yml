@@ -171,6 +171,21 @@ jobs:
           new_ul_end = "#endif /* ARM64_BOARD_CONFIG_MT6781 || ARM64_BOARD_CONFIG_MT6833 */"
           assert old_ul_end in us, "usb_link.c end anchor not found!"
           us = us.replace(old_ul_end, new_ul_end, 1)
+          # Flush pushed files via VNOP_FSYNC and call sync_internal() before WDT_SWRST reboot
+          # so HFS+ updates persist cleanly to internal UFS xnusys without waiting 30s.
+          old_push_close = "\tvl_push_flush();\n\tvnode_close(vpush.vp, FWRITE, ctx);\n"
+          new_push_close = "\tvl_push_flush();\n\t(void)VNOP_FSYNC(vpush.vp, MNT_WAIT, ctx);\n\tvnode_close(vpush.vp, FWRITE, ctx);\n"
+          assert us.count(old_push_close) == 1, "usb_link.c push close anchor not found!"
+          us = us.replace(old_push_close, new_push_close, 1)
+          old_reboot = "\t} else if (IS(\"reboot\")) {\n\t\tprintf(\"LINK: reboot (WDT_MODE 0x%08x)\\n\", rd32(vl.toprgu, WDT_MODE));\n"
+          new_reboot = (
+              "\t} else if (IS(\"reboot\")) {\n"
+              "\t\textern int sync_internal(void);\n"
+              "\t\tprintf(\"LINK: sync + reboot (WDT_MODE 0x%08x)\\n\", rd32(vl.toprgu, WDT_MODE));\n"
+              "\t\t(void)sync_internal();\n"
+          )
+          assert us.count(old_reboot) == 1, "usb_link.c reboot anchor not found!"
+          us = us.replace(old_reboot, new_reboot, 1)
           old_infra = "\tvm_offset_t infra = ml_io_map(INFRA_AO_PA, 0x1000);\n"
           new_infra = (
               "\t{\n"
@@ -577,7 +592,7 @@ jobs:
               (
                   "\tfLkRails = flag != 0;\n",
                   "#if defined(ARM64_BOARD_CONFIG_MT6833)\n"
-                  "\tfLkRails = true; /* MT6833: strictly read-only PMIC (MT6359P) */\n"
+                  "\tfLkRails = true; /* MT6833: allowlisted GPU rails (VPROC1 + VSRAM_MD) */\n"
                   "\tfDvfs = false;\n"
                   "#else\n"
                   "\tfLkRails = flag != 0;\n"
@@ -613,7 +628,7 @@ jobs:
                   "{\n"
                   "#if defined(ARM64_BOARD_CONFIG_MT6833)\n"
                   "\t(void)enAddr; (void)voselAddr; (void)sel;\n"
-                  "\treturn false; /* strictly read-only PMIC on MT6833 */\n"
+                  "\treturn false; /* MT6833 uses allowlisted mt6359_write_pmic_gpu() */\n"
                   "#else\n"
                   "\tif (fPwrap->writeRegulator(voselAddr, 0x7f, sel) != kIOReturnSuccess) {\n"
                   "\t\treturn false;\n"
@@ -872,7 +887,7 @@ jobs:
               assert gs.count(old_g) == 1, f"MappleGPU.cpp anchor count={gs.count(old_g)} for {old_g[:60]!r}"
               gs = gs.replace(old_g, new_g, 1)
           open(gp, "w").write(gs)
-          print("Patched MappleGPU.cpp + MappleGPUUserClient.cpp for MT6833 (strictly read-only PMIC)!")
+          print("Patched MappleGPU.cpp + MappleGPUUserClient.cpp for MT6833 (allowlisted MT6359P GPU rails)!")
           PY
           cat xnu_kernel_mediatek_mt6833/makedefs/MakeInc.boards >> "$D/xnu/makedefs/MakeInc.boards"
           sed -i '' 's/^my \$BUILDER=`whoami`;/my $BUILDER="openmapple";/' "$D/xnu/config/newvers.pl"
