@@ -252,7 +252,7 @@ def build_adt() -> bytes:
             ("compatible", cstr("novatek,NVT-ts-spi")),
             ("spi-gpios", u32(13, 12, 97, 98)),
             ("panel-size", u32(1080, 2400)),
-            ("event-buf", u32(0x21C00)),
+            ("event-buf", u32(0x22D00)),
             ("interrupt-parent", u32(eint_ph)),
             ("interrupts", u32(14, 2)),  # IRQ_TYPE_EDGE_FALLING (live: mt-eint 14 Edge NVT-ts)
         ]),

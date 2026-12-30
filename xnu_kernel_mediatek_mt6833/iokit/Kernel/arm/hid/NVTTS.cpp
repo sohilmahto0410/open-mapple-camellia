@@ -45,7 +45,7 @@
 #define NVT_POINT_BYTES     65
 #define NVT_STALE_MS        500
 #define NVT_POLL_MS         8
-#define NVT_DEFAULT_BUF     0x21C00u
+#define NVT_DEFAULT_BUF     0x22D00u
 
 class NVTTS : public MappleHIDTouch {
 	OSDeclareDefaultStructors(NVTTS);
@@ -193,6 +193,11 @@ NVTTS::start(IOService *provider)
 	OSNumber *eb = OSDynamicCast(OSNumber, provider->getProperty("event-buf"));
 	if (eb) {
 		fEventBuf = eb->unsigned32BitValue();
+	} else {
+		OSData *ebd = OSDynamicCast(OSData, provider->getProperty("event-buf"));
+		if (ebd && ebd->getLength() >= 4) {
+			fEventBuf = *(const uint32_t *)ebd->getBytesNoCopy();
+		}
 	}
 
 	fWorkLoop = IOWorkLoop::workLoop();
@@ -233,12 +238,15 @@ NVTTS::start(IOService *provider)
 		}
 	}
 
-	uint8_t probe[16];
+	uint8_t probe[16], probe2[16];
 	memset(probe, 0, sizeof(probe));
+	memset(probe2, 0, sizeof(probe2));
 	nvtRead(fEventBuf, probe, sizeof(probe));
-	IOLog("NVT: live mode=%u buf=0x%x pins(mo=%u mi=%u clk=%u cs=%u int=%u) probe=%02x %02x %02x %02x %02x %02x\n",
+	nvtRead(0x21C00u, probe2, sizeof(probe2));
+	IOLog("NVT: live mode=%u buf=0x%x pins(mo=%u mi=%u clk=%u cs=%u int=%u) p22d=%02x %02x %02x %02x %02x %02x p21c=%02x %02x %02x %02x %02x %02x\n",
 	    fMode, fEventBuf, fMO, fMI, fCLK, fCS, fINT,
-	    probe[0], probe[1], probe[2], probe[3], probe[4], probe[5]);
+	    probe[0], probe[1], probe[2], probe[3], probe[4], probe[5],
+	    probe2[0], probe2[1], probe2[2], probe2[3], probe2[4], probe2[5]);
 
 	if (fMode == 2) {
 		fTimer->setTimeoutMS(NVT_POLL_MS);
@@ -344,6 +352,11 @@ NVTTS::readReport(void)
 	uint8_t buf[NVT_POINT_BYTES];
 	uint32_t xs[NVT_MAX_FINGERS] = { 0 }, ys[NVT_MAX_FINGERS] = { 0 };
 	nvtRead(fEventBuf, buf, sizeof(buf));
+	static uint32_t sTicks = 0;
+	if (fLog && (sTicks++ % 250u) == 0u) {
+		IOLog("NVT: hb int=%d hdr=%02x %02x %02x %02x %02x %02x csum=%02x down=%x reps=%u\n",
+		    gpioGet(fINT) ? 1 : 0, buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[64], fDownMap, fReports);
+	}
 	uint32_t seen = parseReport(buf, xs, ys);
 	if (seen == 0xFFFFFFFFu) {
 		if (fLog && fBadLogs++ < 10) {
