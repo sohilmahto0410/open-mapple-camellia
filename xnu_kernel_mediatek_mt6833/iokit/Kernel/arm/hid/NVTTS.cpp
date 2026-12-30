@@ -91,50 +91,58 @@ private:
 		uint32_t bit  = 1u << (pin % 32u);
 		return (*(volatile uint32_t *)(fGPIO + GPIO_DIN + bank) & bit) != 0;
 	}
-	inline void spiDelay(void) {
-		IODelay(1); /* ~1 us half-period (~500 kHz Mode 0) prevents NT36672C MISO 0xFF bit-leaks */
+	inline void spiDelay(uint32_t us = 0) {
+		IODelay(us ? us : fDelayUs);
 	}
-	uint8_t spiXferByte(uint8_t tx) {
+	uint8_t spiXferByte(uint8_t tx, uint32_t us = 0) {
 		uint8_t rx = 0;
 		for (int i = 7; i >= 0; i--) {
 			gpioSet(fMO, (tx >> i) & 1);
-			spiDelay();
+			spiDelay(us);
 			gpioSet(fCLK, true);
-			spiDelay();
+			spiDelay(us);
 			rx = (uint8_t)((rx << 1) | (gpioGet(fMI) ? 1 : 0));
 			gpioSet(fCLK, false);
+			spiDelay(us);
 		}
 		return rx;
 	}
-	void nvtSetPage(uint32_t addr) {
+	void nvtSetPage(uint32_t addr, uint32_t us = 0) {
 		uint8_t cmd[3] = { 0xFF, (uint8_t)((addr >> 15) & 0xFF), (uint8_t)((addr >> 7) & 0xFF) };
 		gpioSet(fCS, false);
-		spiDelay();
+		spiDelay(us);
 		for (int i = 0; i < 3; i++) {
-			spiXferByte(cmd[i]);
+			spiXferByte(cmd[i], us);
 		}
-		spiDelay();
+		spiDelay(us);
 		gpioSet(fCS, true);
-		spiDelay();
+		IODelay(15);
 	}
-	void nvtRead(uint32_t addr, uint8_t *out, uint32_t len) {
-		nvtSetPage(addr);
+	void nvtReadRaw(uint8_t cmd, uint8_t *out, uint32_t len, uint32_t us = 0) {
 		gpioSet(fCS, false);
-		spiDelay();
-		spiXferByte((uint8_t)(addr & 0x7F));
-		spiXferByte(0x00); /* Novatek SPI read dummy byte */
+		spiDelay(us);
+		spiXferByte((uint8_t)(cmd & 0x7F), us);
+		spiXferByte(0x00, us); /* Novatek SPI read dummy byte */
 		for (uint32_t i = 0; i < len; i++) {
-			out[i] = spiXferByte(0x00);
+			out[i] = spiXferByte(0x00, us);
 		}
-		spiDelay();
+		spiDelay(us);
 		gpioSet(fCS, true);
+		IODelay(15);
 	}
-	static bool nvtChecksumOK(const uint8_t *b) {
+	void nvtRead(uint32_t addr, uint8_t *out, uint32_t len, uint32_t us = 0) {
+		nvtSetPage(addr, us);
+		nvtReadRaw((uint8_t)(addr & 0x7F), out, len, us);
+	}
+	static uint8_t nvtCalcChecksum(const uint8_t *b) {
 		uint8_t s = 0;
 		for (int i = 0; i < 64; i++) {
 			s = (uint8_t)(s + b[i]);
 		}
-		return b[64] == (uint8_t)(~s + 1);
+		return (uint8_t)(~s + 1);
+	}
+	static bool nvtChecksumOK(const uint8_t *b) {
+		return b[64] == nvtCalcChecksum(b);
 	}
 	uint32_t parseReport(const uint8_t *buf, uint32_t *xs, uint32_t *ys);
 	void liftAll(const char *why);
@@ -149,11 +157,14 @@ private:
 	uint32_t                fMO, fMI, fCLK, fCS, fINT;
 	uint32_t                fEventBuf;
 	uint32_t                fPanelW, fPanelH;
-	uint32_t                fMode, fLog;
+	uint32_t                fMode, fLog, fDelayUs, fNoPage;
 	uint32_t                fDownMap;
 	uint32_t                fLastX[NVT_MAX_FINGERS];
 	uint32_t                fLastY[NVT_MAX_FINGERS];
 	uint32_t                fReports, fBadLogs, fIdleStreak;
+	uint32_t                fIntLowCnt, fChangeLogs;
+	uint8_t                 fPrevHdr[6];
+	uint8_t                 fPrevCsum;
 };
 
 OSDefineMetaClassAndStructors(NVTTS, MappleHIDTouch);
@@ -175,6 +186,13 @@ NVTTS::start(IOService *provider)
 	}
 	fLog = 0;
 	PE_parse_boot_argn("mp_touch_log", &fLog, sizeof(fLog));
+	fDelayUs = 2;
+	PE_parse_boot_argn("mp_touch_delay", &fDelayUs, sizeof(fDelayUs));
+	if (fDelayUs == 0 || fDelayUs > 20) {
+		fDelayUs = 2;
+	}
+	fNoPage = 0;
+	PE_parse_boot_argn("mp_touch_nopage", &fNoPage, sizeof(fNoPage));
 
 	fMO = 13; fMI = 12; fCLK = 97; fCS = 98; fINT = 14;
 	fEventBuf = NVT_DEFAULT_BUF;
@@ -238,15 +256,47 @@ NVTTS::start(IOService *provider)
 		}
 	}
 
-	uint8_t probe[16], probe2[16];
-	memset(probe, 0, sizeof(probe));
-	memset(probe2, 0, sizeof(probe2));
-	nvtRead(fEventBuf, probe, sizeof(probe));
-	nvtRead(0x21C00u, probe2, sizeof(probe2));
-	IOLog("NVT: live mode=%u buf=0x%x pins(mo=%u mi=%u clk=%u cs=%u int=%u) p22d=%02x %02x %02x %02x %02x %02x p21c=%02x %02x %02x %02x %02x %02x\n",
-	    fMode, fEventBuf, fMO, fMI, fCLK, fCS, fINT,
-	    probe[0], probe[1], probe[2], probe[3], probe[4], probe[5],
-	    probe2[0], probe2[1], probe2[2], probe2[3], probe2[4], probe2[5]);
+	uint8_t p00[65], p00d5[8], np00[8], p50[2], p51[2], p60[6], p78[12], p9a[3], trim[6], p21c[6];
+	memset(p00, 0, sizeof(p00));
+	memset(p00d5, 0, sizeof(p00d5));
+	memset(np00, 0, sizeof(np00));
+	memset(p50, 0, sizeof(p50));
+	memset(p51, 0, sizeof(p51));
+	memset(p60, 0, sizeof(p60));
+	memset(p78, 0, sizeof(p78));
+	memset(p9a, 0, sizeof(p9a));
+	memset(trim, 0, sizeof(trim));
+	memset(p21c, 0, sizeof(p21c));
+
+	nvtRead(fEventBuf, p00, sizeof(p00));
+	nvtReadRaw((uint8_t)(fEventBuf & 0x7F), np00, sizeof(np00));
+	nvtRead(fEventBuf, p00d5, sizeof(p00d5), 5);
+	nvtRead(fEventBuf | 0x50u, p50, sizeof(p50));
+	nvtRead(fEventBuf | 0x51u, p51, sizeof(p51));
+	nvtRead(fEventBuf | 0x60u, p60, sizeof(p60));
+	nvtRead(fEventBuf | 0x78u, p78, sizeof(p78));
+	nvtRead(fEventBuf | 0x9Au, p9a, sizeof(p9a));
+	nvtRead(0x1F64Eu, trim, sizeof(trim));
+	nvtRead(0x21C00u, p21c, sizeof(p21c));
+	/* Leave page on EVENT_BUF_ADDR for fast/no-page reads. */
+	nvtSetPage(fEventBuf);
+	memcpy(fPrevHdr, p00, sizeof(fPrevHdr));
+	fPrevCsum = p00[64];
+
+	IOLog("NVT: live mode=%u buf=0x%x d=%u nopg=%u pins(mo=%u mi=%u clk=%u cs=%u int=%u) int=%d\n",
+	    fMode, fEventBuf, fDelayUs, fNoPage, fMO, fMI, fCLK, fCS, fINT, gpioGet(fINT) ? 1 : 0);
+	IOLog("NVT: p00=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x c=%02x/%02x np=%02x %02x %02x %02x %02x %02x\n",
+	    p00[0], p00[1], p00[2], p00[3], p00[4], p00[5], p00[6], p00[7], p00[8], p00[9], p00[10], p00[11],
+	    p00[64], nvtCalcChecksum(p00), np00[0], np00[1], np00[2], np00[3], np00[4], np00[5]);
+	IOLog("NVT: p00d5=%02x %02x %02x %02x %02x %02x p50=%02x %02x p51=%02x %02x p60=%02x %02x %02x %02x %02x %02x\n",
+	    p00d5[0], p00d5[1], p00d5[2], p00d5[3], p00d5[4], p00d5[5],
+	    p50[0], p50[1], p51[0], p51[1],
+	    p60[0], p60[1], p60[2], p60[3], p60[4], p60[5]);
+	IOLog("NVT: p78=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x p9a=%02x %02x %02x trim=%02x %02x %02x %02x %02x %02x p21c=%02x %02x %02x %02x %02x %02x\n",
+	    p78[0], p78[1], p78[2], p78[3], p78[4], p78[5], p78[6], p78[7], p78[8], p78[9], p78[10], p78[11],
+	    p9a[0], p9a[1], p9a[2],
+	    trim[0], trim[1], trim[2], trim[3], trim[4], trim[5],
+	    p21c[0], p21c[1], p21c[2], p21c[3], p21c[4], p21c[5]);
 
 	if (fMode == 2) {
 		fTimer->setTimeoutMS(NVT_POLL_MS);
@@ -351,17 +401,39 @@ NVTTS::readReport(void)
 {
 	uint8_t buf[NVT_POINT_BYTES];
 	uint32_t xs[NVT_MAX_FINGERS] = { 0 }, ys[NVT_MAX_FINGERS] = { 0 };
-	nvtRead(fEventBuf, buf, sizeof(buf));
+	bool intVal = gpioGet(fINT);
+	if (!intVal) {
+		fIntLowCnt++;
+	}
+	if (fNoPage) {
+		nvtReadRaw((uint8_t)(fEventBuf & 0x7F), buf, sizeof(buf));
+	} else {
+		nvtRead(fEventBuf, buf, sizeof(buf));
+	}
+	uint8_t calc = nvtCalcChecksum(buf);
+	if (fLog && fChangeLogs < 16 && (memcmp(buf, fPrevHdr, sizeof(fPrevHdr)) != 0 || buf[64] != fPrevCsum)) {
+		fChangeLogs++;
+		memcpy(fPrevHdr, buf, sizeof(fPrevHdr));
+		fPrevCsum = buf[64];
+		IOLog("NVT: chg int=%d hdr=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x c=%02x/%02x\n",
+		    intVal ? 1 : 0,
+		    buf[0], buf[1], buf[2], buf[3], buf[4], buf[5],
+		    buf[6], buf[7], buf[8], buf[9], buf[10], buf[11],
+		    buf[64], calc);
+	}
 	static uint32_t sTicks = 0;
 	if (fLog && (sTicks++ % 250u) == 0u) {
-		IOLog("NVT: hb int=%d hdr=%02x %02x %02x %02x %02x %02x csum=%02x down=%x reps=%u\n",
-		    gpioGet(fINT) ? 1 : 0, buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[64], fDownMap, fReports);
+		IOLog("NVT: hb int=%d lo=%u hdr=%02x %02x %02x %02x %02x %02x %02x %02x c=%02x/%02x down=%x reps=%u\n",
+		    intVal ? 1 : 0, fIntLowCnt,
+		    buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+		    buf[64], calc, fDownMap, fReports);
+		fIntLowCnt = 0;
 	}
 	uint32_t seen = parseReport(buf, xs, ys);
 	if (seen == 0xFFFFFFFFu) {
-		if (fLog && fBadLogs++ < 10) {
-			IOLog("NVT: bad/csum hdr %02x %02x %02x %02x csum=%02x\n",
-			    buf[0], buf[1], buf[2], buf[3], buf[64]);
+		if (fLog && fBadLogs++ < 6) {
+			IOLog("NVT: bad/csum hdr %02x %02x %02x %02x c=%02x/%02x\n",
+			    buf[0], buf[1], buf[2], buf[3], buf[64], calc);
 		}
 		if (fDownMap != 0 && ++fIdleStreak >= 5) {
 			liftAll(" (bad streak)");
