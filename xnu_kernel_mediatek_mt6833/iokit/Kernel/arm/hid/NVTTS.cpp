@@ -248,7 +248,7 @@ NVTTS::start(IOService *provider)
 	}
 	fNoPage = 0;
 	PE_parse_boot_argn("mp_touch_nopage", &fNoPage, sizeof(fNoPage));
-	fFwMode = 1; /* 0=off, 1=auto when FWINFO broken, 2=force */
+	fFwMode = 0; /* 0=off (safe default; never clobber live SRAM), 1=auto when FWINFO broken, 2=force */
 	PE_parse_boot_argn("mp_touch_fw", &fFwMode, sizeof(fFwMode));
 
 	fMO = 13; fMI = 12; fCLK = 97; fCS = 98; fINT = 14;
@@ -335,6 +335,68 @@ NVTTS::start(IOService *provider)
 	nvtRead(fEventBuf | 0x9Au, p9a, sizeof(p9a));
 	nvtRead(0x1F64Eu, trim, sizeof(trim));
 	nvtRead(0x21C00u, p21c, sizeof(p21c));
+	/* Pad loopback sanity check: verify MO/CLK/CS actually toggle on the physical pins. */
+	gpioSet(fMO, true);  spiDelay(2); bool mo1 = gpioGet(fMO);
+	gpioSet(fMO, false); spiDelay(2); bool mo0 = gpioGet(fMO);
+	gpioSet(fCLK, true); spiDelay(2); bool ck1 = gpioGet(fCLK);
+	gpioSet(fCLK, false);spiDelay(2); bool ck0 = gpioGet(fCLK);
+	gpioSet(fCS, false); spiDelay(2); bool cs0 = gpioGet(fCS);
+	gpioSet(fCS, true);  spiDelay(2); bool cs1 = gpioGet(fCS);
+	IOLog("NVT: pads mo=%d/%d clk=%d/%d cs=%d/%d int=%d\n", mo0 ? 1 : 0, mo1 ? 1 : 0, ck0 ? 1 : 0, ck1 ? 1 : 0, cs0 ? 1 : 0, cs1 ? 1 : 0, gpioGet(fINT) ? 1 : 0);
+
+	/* Test SPI read framing variants on page 0x22D00:
+	 *  - normal (CS high between setpage and read, dummy=1)
+	 *  - continuous CS (hold CS low across setpage + read)
+	 *  - dummy=0 and dummy=2
+	 *  - offset sweep 0x00 vs 0x01 vs 0x10 vs 0x40 vs 0x78
+	 *  - SPI read with CPHA=1 (sample on falling edge) */
+	uint8_t vc[6] = { 0 }, vd0[6] = { 0 }, vd2[6] = { 0 }, v01[6] = { 0 }, v10[6] = { 0 }, v40[6] = { 0 }, vcp[6] = { 0 };
+	{
+		gpioSet(fCS, false); spiDelay(2);
+		spiXferByte(0xFFu, 2); spiXferByte(0x04u, 2); spiXferByte(0x5Au, 2);
+		spiXferByte(0x00u, 2); spiXferByte(0x00u, 2);
+		for (int i = 0; i < 6; i++) vc[i] = spiXferByte(0x00u, 2);
+		spiDelay(2); gpioSet(fCS, true); IODelay(15);
+	}
+	{
+		nvtSetPage(fEventBuf, 2);
+		gpioSet(fCS, false); spiDelay(2);
+		spiXferByte(0x00u, 2);
+		for (int i = 0; i < 6; i++) vd0[i] = spiXferByte(0x00u, 2);
+		spiDelay(2); gpioSet(fCS, true); IODelay(15);
+	}
+	{
+		nvtSetPage(fEventBuf, 2);
+		gpioSet(fCS, false); spiDelay(2);
+		spiXferByte(0x00u, 2); spiXferByte(0x00u, 2); spiXferByte(0x00u, 2);
+		for (int i = 0; i < 6; i++) vd2[i] = spiXferByte(0x00u, 2);
+		spiDelay(2); gpioSet(fCS, true); IODelay(15);
+	}
+	nvtRead(fEventBuf | 0x01u, v01, 6, 2);
+	nvtRead(fEventBuf | 0x10u, v10, 6, 2);
+	nvtRead(fEventBuf | 0x40u, v40, 6, 2);
+	{
+		nvtSetPage(fEventBuf, 2);
+		gpioSet(fCS, false); spiDelay(2);
+		spiXferByte(0x00u, 2); spiXferByte(0x00u, 2);
+		for (int i = 0; i < 6; i++) {
+			uint8_t rx = 0;
+			for (int b = 7; b >= 0; b--) {
+				gpioSet(fCLK, true); spiDelay(2);
+				gpioSet(fMO, false); spiDelay(2);
+				gpioSet(fCLK, false); spiDelay(2);
+				rx = (uint8_t)((rx << 1) | (gpioGet(fMI) ? 1 : 0));
+			}
+			vcp[i] = rx;
+		}
+		spiDelay(2); gpioSet(fCS, true); IODelay(15);
+	}
+	IOLog("NVT: fram cont=%02x%02x%02x%02x d0=%02x%02x%02x%02x d2=%02x%02x%02x%02x cpha1=%02x%02x%02x%02x\n",
+	    vc[0], vc[1], vc[2], vc[3], vd0[0], vd0[1], vd0[2], vd0[3],
+	    vd2[0], vd2[1], vd2[2], vd2[3], vcp[0], vcp[1], vcp[2], vcp[3]);
+	IOLog("NVT: offs 01=%02x%02x%02x%02x 10=%02x%02x%02x%02x 40=%02x%02x%02x%02x\n",
+	    v01[0], v01[1], v01[2], v01[3], v10[0], v10[1], v10[2], v10[3], v40[0], v40[1], v40[2], v40[3]);
+
 	/* Leave page on EVENT_BUF_ADDR for fast/no-page reads. */
 	nvtSetPage(fEventBuf);
 	memcpy(fPrevHdr, p00, sizeof(fPrevHdr));
