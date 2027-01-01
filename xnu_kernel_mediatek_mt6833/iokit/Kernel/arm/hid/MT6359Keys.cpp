@@ -146,16 +146,26 @@ MT6359Keys::readPMIC(uint16_t addr, uint16_t *out)
 bool
 MT6359Keys::writePMICGpu(uint16_t addr, uint16_t val)
 {
-	/* Hard allowlist: ONLY MT6359P GPU rails (buck_vproc1, ldo_vsram_md) and
-	 * big-cluster CPU rails (buck_vgpu11 ELR0 0x15b4 <= 775 mV = 0x3c,
-	 * ldo_vsram_others ELR 0x1b48 <= 775 mV = 0x2c) verified from live.dtb
-	 * and live Android DVFS tables. */
+	/* Hard allowlist: ONLY MT6359P GPU rails (buck_vproc1, ldo_vsram_md),
+	 * big-cluster A76 CPU rails (buck_vgpu11 ELR0 0x15b4 <= 775 mV = 0x3c,
+	 * ldo_vsram_others ELR 0x1b48 <= 775 mV = 0x2c), and little-cluster A55
+	 * CPU rails (buck_vproc2 ELR0 0x17b2 <= 825 mV = 0x44,
+	 * ldo_vsram_proc2 ELR 0x1b46 <= 825 mV = 0x34) verified from live.dtb,
+	 * mainline Linux mt6359p/registers.h, and live Android DVFS tables. */
 	if (addr == 0x15b4u) {
 		if ((val & 0x7fu) > 0x3cu) { /* <= 775 mV (verified Android MT_CPU_DVFS_L OPP[0] 2203 MHz) */
 			return false;
 		}
 	} else if (addr == 0x1b48u) {
 		if ((val & 0x7fu) > 0x2cu) { /* <= 775 mV (ldo_vsram_others 500 + 6.25*sel) */
+			return false;
+		}
+	} else if (addr == 0x17b2u) {
+		if ((val & 0x7fu) > 0x44u) { /* <= 825 mV (verified Android MT_CPU_DVFS_LL OPP[0] 2000 MHz) */
+			return false;
+		}
+	} else if (addr == 0x1b46u) {
+		if ((val & 0x7fu) > 0x34u) { /* <= 825 mV (ldo_vsram_proc2 500 + 6.25*sel) */
 			return false;
 		}
 	} else if (addr == 0x172eu) {
